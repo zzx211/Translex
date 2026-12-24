@@ -1,0 +1,212 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Academic Translator — "印墨与纸 / Proof Ink & Paper" design tokens.
+   Calm graphite-slate desk, clean paper surfaces, blue-black letterpress ink,
+   one restrained printer's blue accent. All status tones stay neutral (user rule:
+   no jarring red/amber/green status flashes). */
+:root {
+  --desk: #e9edf2;
+  --bg: #e9edf2;
+  --surface: #fcfefe;
+  --surface-subtle: #f3f5f8;
+  --surface-hover: #e9eef3;
+  --border: #dce2ea;
+  --border-strong: #c4ced9;
+  --text: #1a2632;
+  --text-secondary: #495664;
+  --text-muted: #5b6875;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #eaf1fe;
+  --accent-border: #bdd2fb;
+  --primary: #2563eb;
+  --primary-hover: #1d4ed8;
+  --on-primary: #ffffff;
+  /* Status & destructive surfaces intentionally stay neutral slate/ink. */
+  --danger: #495664;
+  --danger-soft: #f3f5f8;
+  --warning: #495664;
+  --warning-soft: #f3f5f8;
+  --backdrop: rgba(22, 31, 42, 0.34);
+  color-scheme: light;
+}
+
+.dark {
+  --desk: #10151b;
+  --bg: #10151b;
+  --surface: #171d25;
+  --surface-subtle: #202832;
+  --surface-hover: #28333f;
+  --border: #2b3542;
+  --border-strong: #3d4b5b;
+  --text: #e5ebf0;
+  --text-secondary: #aeb9c5;
+  --text-muted: #8e9ba8;
+  --accent: #60a5fa;
+  --accent-hover: #93c5fd;
+  --accent-soft: #1d2d44;
+  --accent-border: #35578a;
+  --primary: #3b82f6;
+  --primary-hover: #2563eb;
+  --on-primary: #ffffff;
+  --danger: #aeb9c5;
+  --danger-soft: #202832;
+  --warning: #aeb9c5;
+  --warning-soft: #202832;
+  --backdrop: rgba(4, 8, 14, 0.62);
+  color-scheme: dark;
+}
+
+* {
+  border-color: var(--border);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Noto Sans CJK SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+em,
+i {
+  font-style: normal;
+}
+
+::selection {
+  background: rgba(37, 99, 235, 0.18);
+  color: var(--text);
+}
+
+/* Tactile paper sheets on the reading desk — crisp corners, real paper shadow, white paper in both themes. */
+.paper-sheet {
+  background-color: #ffffff;
+  border: 1px solid rgba(26, 38, 50, 0.1);
+  box-shadow:
+    0 1px 1px rgba(26, 38, 50, 0.04),
+    0 3px 8px -2px rgba(26, 38, 50, 0.08),
+    0 22px 44px -24px rgba(26, 38, 50, 0.28);
+}
+.dark .paper-sheet {
+  border-color: rgba(0, 0, 0, 0.55);
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.5),
+    0 24px 48px -20px rgba(0, 0, 0, 0.68);
+}
+
+/* Floating proof slips (hover translation, menus, popovers) */
+.proof-slip {
+  background-color: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--tw-shadow, 0 12px 32px -12px rgba(18, 26, 34, 0.24), 0 2px 8px rgba(18, 26, 34, 0.08));
+}
+
+/* Quiet scrollbars for long reading sessions */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+button:not(:disabled),
+[role="button"]:not(:disabled),
+[role="switch"]:not(:disabled),
+[role="tab"]:not(:disabled) {
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+a {
+  -webkit-tap-highlight-color: transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@keyframes pulse-soft {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+}
+.animate-pulse-soft {
+  animation: pulse-soft 1.8s ease-in-out infinite;
+}
+
+input[type="checkbox"],
+input[type="checkbox"],
+input[type="radio"],
+input[type="range"] {
+  accent-color: var(--accent);
+}
+input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+/* Search matches inside PDF text: calm blue-ink wash, never neon yellow. */
+.reader-mark {
+  background: rgba(37, 99, 235, 0.16);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.dark .reader-mark {
+  background: rgba(96, 165, 250, 0.26);
+}
+
+/* Reading-mode selectable text layer over original PDF page image */
+.pdf-selectable-layer {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.pdf-selectable-layer span {
+  color: transparent;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.pdf-selectable-layer span::selection {
+  background: rgba(37, 99, 235, 0.24);
+  color: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

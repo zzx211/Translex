@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="146" height="22" viewBox="0 0 146 22" role="img" aria-label="inference: local-first">
+  <defs>
+    <clipPath id="r"><rect width="146" height="22" rx="5" fill="#fff"/></clipPath>
+    <linearGradient id="g" x2="0" y2="100%"><stop offset="0" stop-color="#fff" stop-opacity=".08"/><stop offset="1" stop-opacity=".04"/></linearGradient>
+  </defs>
+  <g clip-path="url(#r)">
+    <rect width="73" height="22" fill="#475569"/>
+    <rect x="73" width="73" height="22" fill="#2563eb"/>
+    <rect width="146" height="22" fill="url(#g)"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana, DejaVu Sans, Geneva, sans-serif" font-size="11">
+    <text x="36.5" y="15.5" fill-opacity=".18">inference</text>
+    <text x="36.5" y="14.5">inference</text>
+    <text x="109.5" y="15.5" fill-opacity=".18">local-first</text>
+    <text x="109.5" y="14.5">local-first</text>
+  </g>
+</svg>

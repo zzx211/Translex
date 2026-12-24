@@ -1,0 +1,237 @@
+# 架构与数据库设计
+
+## 1. 总体架构
+
+前后端分离、单机单用户、本地优先：
+
+- **前端**：React 18 + TypeScript + Vite + Tailwind CSS + Radix UI（shadcn/ui 组织模式，组件源码位于 `src/components/ui`）。三个主页面使用 React Router：
+  - `/`：文献资料库（`LibraryPage` + 共享侧栏 `Shell`）
+  - `/reader/:documentId`：文档阅读与翻译（独立沉浸式全屏 `ReaderPage`）
+  - `/settings`：设置（严格四个标签：本地模型 / 翻译偏好 / 阅读体验 / 数据管理）
+- **后端**：Python + FastAPI + SQLite（WAL）+ PyMuPDF。生产模式由 FastAPI 直接托管 `frontend/dist` 静态资源与非 `/api` 路径的 SPA fallback，只有一个进程端口，不引入额外服务。
+- **实时通信**：SSE（Server-Sent Events，`GET /api/events`）。进程内 `EventBroker` 维护异步队列集合，满队列丢弃最旧事件并依靠前端重同步避免阻塞后端；15 秒心跳注释帧防止代理超时；前端在 SSE 断开时自动重连并启用低频兜底轮询，SSE 恢复后通过 `hello` 事件校准状态。
+- **本地模型推理**：统一抽象 `BaseModelProvider`（`health_check`、`chat`），默认实现 `OpenAICompatibleLocalProvider` 对接本地 `llama-server` 的 OpenAI 兼容接口，同时支持本地 Ollama。所有推理服务地址强制校验为本机回环地址（`127.0.0.1` / `localhost` / `::1`），从架构上杜绝误传云端。
+- **图内 OCR 与版式保持渲染**：独立的 `GLMOCRService`（按需拉起多模态 `llama-server` 识别插图内文字）与 `LayoutService`（在原 PDF 页内容流上做文字擦除替换、图内标签原位绘制、生成版式译文页 JPEG 与双页对照 PDF），翻译模型与 OCR 模型互不抢占 KV 槽位。
+
+## 2. SQLite 数据库设计
+
+数据库文件：`{data_dir}/academic_translator.db`，启动开启：
+
+```sql
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = FULL;
+PRAGMA busy_timeout = 30000;
+```
+
+每个请求/操作使用独立连接并通过 `BEGIN IMMEDIATE` 写事务 + 进程内可重入写锁串行化写操作，避免跨线程共享游标与“database is locked”。删除文档时由外键 `ON DELETE CASCADE` 正确级联清理。
+
+### 需求规定的核心表
+
+1. **folders**：`id`（UUID PK）、`name`、`sort_order`、`created_at`、`updated_at`。
+   - 唯一索引 `idx_folders_name_nocase ON folders(name COLLATE NOCASE)` 保证同级扁平名称不重复。
+2. **documents**：`id`（PK）、`folder_id`（`REFERENCES folders(id) ON DELETE SET NULL`）、`title`、`original_filename`、`file_path`（存相对文件名 `"{id}.pdf"`，迁移目录无需改库内路径）、`file_size`、`sha256`、`page_count`、`status`（`not_started/translating/paused/completed/failed`）、`parse_status`（`pending/parsing/ready/failed`）、`error_message`、`notes`、`authors`、`doi`、`toc_json`、`title_manually_set`、统计列（`total_sentences/translated_sentences/completed_pages/failed_pages`）、阅读位置列（`last_page/scroll_ratio/last_read_at`）、`deleted_at`（软删除时间，回收站）、`pre_trash_status`（恢复时参考）、时间戳。
+3. **pages**：`page_id`（PK）、`document_id`（CASCADE）、`page_number`、`width`、`height`、`raw_text`、`status`（`pending/translating/completed/failed`）、`sentence_count`、`completed_sentences`、`error_message`、`priority`（用户“优先翻译本页”提升值）、时间戳，`UNIQUE(document_id, page_number)`。
+4. **paragraphs**（结构辅助表）：`paragraph_id`（PK）、`document_id`（CASCADE）、`page_number`、`end_page_number`、`kind`、`order_index`、`source_text`、`bbox_json`。
+5. **sentences**：
+   - 需求要求字段全部具备：`sentence_id`（PK）、`document_id`（CASCADE）、`page_number`、`source_text`、`machine_translation`、`edited_translation`、`final_translation`、`is_manually_edited`（CHECK 0/1）、`updated_at`。
+   - 扩展字段：`end_page_number`、`paragraph_id`（SET NULL）、`page_id`（CASCADE）、`order_index`、`sentence_index`、`kind`、`bbox_json`、`revision`（人工编辑乐观锁版本号）、`translation_status`（`pending/translating/completed/failed/preserved`）、`warning`、`retry_count`、`created_at`。
+6. **translation_tasks**：`id`（PK）、`document_id`（CASCADE）、`status`（`queued/running/paused/completed/failed/cancelled`）、`pause_reason`（`user/model_unavailable/model_offline/low_memory`）、`priority`、`current_page`、`completed_pages/failed_pages/total_pages`、`attempt_count`、`last_error`、`worker_id`、`heartbeat_at`、时间戳。
+   - **部分唯一索引** `idx_tasks_one_active_per_doc ON translation_tasks(document_id) WHERE status IN ('queued','running','paused')` 保证同一文献最多一个活跃任务，从数据库层杜绝并发重任务。
+7. **edit_history**：`id`（PK）、`sentence_id`（CASCADE）、`document_id`（CASCADE）、`source`（`manual/machine/machine_background/restore_machine/undo_audit/retranslate_replace/history_restore`）、`old_text/new_text`、完整的前后快照（`old/new_final_translation`、`old/new_edited_translation`、`old/new_is_manually_edited`、`old/new_machine_translation`）、`note`、`undone`（撤销标记，支持连续多步撤销栈）、`created_at`。
+8. **app_settings**：`key`（PK：`model`、`translation`、`reading`、`app`）、`value_json`、`updated_at`，设置服务与默认值深合并并逐字段范围校验。
+
+### 支撑映射、队列与阅读的辅助表
+
+- `sentence_page_refs(sentence_id FK CASCADE, page_number, segment_text, PK(sentence_id, page_number))`：记录一个句子在每个原始页上的精确片段，支撑跨页句追踪与第 N 页“承接上页”索引。
+- `alignment_groups(id PK, document_id FK CASCADE, page_number, paragraph_id, source_sentence_ids JSON, custom_translation, order_index, updated_at)` + `alignment_history`：表达默认 1:1、合并 N:1（一个组含多个源句 ID）与拆分 1:N（多个组共享同一源句 ID）。单句组 `custom_translation` 为空，始终跟随句子的 `final_translation`；组块自定义文本优先用于展示和导出，单句字段仍完整保留。`undo_group` / 历史恢复通过 `alignment_history` 与 `edit_history` 支持。
+- `parse_jobs`：解析队列持久化表（含每文档一个活跃解析的部分唯一索引）。
+- `glossary_terms`：`scope`（`global`/`document`）、`document_id`（CASCADE，可空）、`source_term`、`target_term`、`confirmed`（0 候选 / 1 用户确认）、`occurrences`；两个表达式部分唯一索引分别约束全局与文档内英文术语小写唯一。
+- `reading_sessions`：按 `(document_id, client_session_id)` 唯一记录每次阅读会话的开始时间、最后活跃时间、最后阅读页与累计秒数。
+- `figure_labels(label_id PK, document_id FK CASCADE, page_number, bbox_json, origin('vector'|'ocr'), source_text, translation, is_manually_edited, bg_color_json, updated_at)`：插图内标签（矢量文字行或 OCR 文字框）的原文、译文、人工编辑标记与光栅背景色采样。非破坏增量同步：只插入新出现的标签、只填补 NULL 译文、清理已消失的自动标签 ID，绝不把已有/人工译文重置回 NULL。
+- 图标签 OCR 完成标记保存在 `app_settings` 的 `ocr_done:{document_id}:{page_number}`（`value_json.sig` 为页数:句数签名，文献重解析后自动失效重做）。
+
+## 3. PDF 解析与跨页合并管线
+
+`backend/app/services/pdf_parser.py`：
+
+1. 两遍读取（用 `load_page` 逐页读取并及时释放页面对象，从不渲染整页位图，内存占用低）：
+   - 第一遍对最多 30 个均匀采样页统计正文中位字号，以及页顶/页底短文本（≤2 行、≤140 字符）归一化模式（数字替换为 `#`）的出现频次，识别跨页重复页眉页脚。**多行正文段落绝不进入页眉页脚候选**。
+   - 第二遍逐块提取行与 span 字体信息，过滤严格页眉/页脚几何区内的重复模式、孤立页码与竖排侧标。
+2. 双栏排序：按块 x 坐标分布判断是否为双栏；若双栏则识别跨栏全宽分隔块（标题、摘要、跨栏图表），在相邻全宽块形成的水平带内先左栏自上而下、再右栏自上而下排序。
+3. 块分类与合并：标题、各级标题（编号/正则/字号与加粗启发）、图注（`Figure 1.`/`Table 2:` 带标点或较小字号短文本，避免把 `Table 2 reports...` 正文句误判成图注）、公式（公式字体特征或高数学符号密度短文本）、参考文献区（References/Bibliography 至 Appendix 之间或典型 `[n]` 带年份条目）、脚注（小字号底部）、列表项、普通段落。
+4. 段内断词与跨页合并：同段相邻块及跨页首正文块（前页尾部段落无句末终止符或以连字符/逗号/连词结尾、后页起始小写）合并为逻辑段落；断词连字符按词根与前缀规则去除（`transfor-` + `mer` → `transformer`），并记录连接符保证各页精确子片段可无损拼回完整句。
+5. 句子切分：先长度无关方式遮蔽 URL/DOI 中的点、`et al.`/`e.g.`/`Fig.` 等缩写点、人名单首字母点、小数点与省略号，再按句末标点与后续大写/编号边界扫描，并对句末 `[12]` 引用不拆分；超长句在分号/从句边界二次切分。参考文献、公式、标题等保持整单元。
+6. **原子持久化**：解析计算在后台线程完成后，通过一次数据库写事务同时写入页面、段落、句子、页引用、默认 1:1 `alignment_groups`、解析任务状态并创建翻译任务。解析中途应用退出不会留下半截页面数据，重启将 `parsing` 恢复为 `pending` 重新原子解析。
+7. **扫描页识别**：页面正文字符数 < 25 且含图片/大量矢量图形时标记该页 `failed`（明确错误说明）；若全篇平均字符 < 60 且 ≥80% 页面为图像页则标记整篇扫描版失败，不创建翻译任务、不生成任何假译文，原始 PDF 保留。
+
+## 4. 本地模型层（Hy-MT3 定制）
+
+`model_manager.py` 负责模型全生命周期，`translator.py` 负责提示词与校验。
+
+### 运行时与模型管理
+
+- 固定验证版本 `llama.cpp b13623`（官方 arm64 `tar.gz` 包内置固定 SHA-256 `15f87d…` 与混元 `hunyuan-dense` 支持）。解包后执行 `llama-server --version` 冒烟测试，去除 quarantine 属性。
+- 模型目录（`MODEL_CATALOG`）含官方 URL、精确字节大小与官方 LFS SHA-256：
+  - 默认 `hy-mt3-1.8b-q8`：`Hy-MT3-1.8B-Q8_0.gguf`，SHA-256 `03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8`。
+  - 备选 `hy-mt3-1.8b-q4`：`Hy-MT3-1.8B-Q4_K_M.gguf`，SHA-256 `bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942`。
+- 下载使用 `httpx` 流式 `Range` 断点续传（服务器不支持 Range 时自动从头重下），32KB 块实时写盘，支持取消保留 `.part`，落盘 `fsync` 后独立重算 SHA-256，原子 `os.replace` 为正式文件。下载前检查磁盘可用空间。
+- 启动参数（关键已实测验证组合）：
+  - `--host 127.0.0.1 --port <随机空闲端口> --api-key <每次启动随机 32 字节 urlsafe 密钥>`
+  - `-c 4096 -np 1 -b 512 -ub 256 -t <默认物理核数上限 8>`
+  - `-ctk q8_0 -ctv q8_0 -fa on`（注意：**llama.cpp 强制要求量化 V 缓存配合 Flash Attention 开启**，实测启动失败约束后已固定此组合）
+  - `-ngl 99`（Apple Silicon Metal GPU 卸载）、`--jinja`、`--no-webui`。
+  - **模型与运行时多路径发现（免重复安装）**：`resolve_existing_model_file()` 依次查当前 `models_dir` 与项目内置 `.data/models`（校验精确字节大小，复用前再验 SHA-256，匹配则原地复用、不复制不下载）；`find_binary()` 依次查自定义路径、当前 `paths.runtime`、项目 `.data/runtime`、Homebrew 路径与 `PATH`。开发模式 `dev.mjs` 与生产 `start.sh` 默认共用同一用户数据目录，避免双库分叉导致的“明明有模型却提示重装”。
+- **启动锁分层防死锁与全阶段可取消**：公开 `start_server()` 获取 `asyncio.Lock` `_op_lock` 后调用内部无锁方法 `_start_server_locked(cancel_event)`；安装管线 `_install_pipeline` 持锁期间只调用 `_start_server_locked`（修复了原先持锁再调公开 `start_server()` 造成的不可重入死锁、卡在 99% 的问题），释放 `_op_lock` 后才进入 `self_test` 阶段。加载轮询循环检查 `cancel_event`（取消时清理已拉起子进程），`cancel_install()` 在所有阶段可用（1.5 秒宽限后强制取消任务），自检阶段不持锁因此停止/状态接口永不阻塞。
+- **加载进程健康复用与模型一致性**：复用已在运行的托管进程前同时核对 `_loaded_model_path == active_model_path().resolve()`，模型路径已变化时先停旧进程再启动新模型。
+- 同一时间只启动一个模型子进程；切换模型先 `_stop_server_locked()` 卸载旧进程。后端退出（SIGTERM/SIGINT）时终止进程组并 `wait`；uvicorn 启动参数带 `--timeout-graceful-shutdown 5`，防止浏览器 SSE 长连接导致优雅退出无限等待；`stop.sh` 只终止命令行匹配本项目根目录的 uvicorn 及本应用数据目录/运行时的 `llama-server`，不误伤其他项目进程。
+
+### Hy-MT3 提示词与采样策略
+
+根据官方模型卡实测调整：
+
+- **不使用 system prompt**，仅发送 `user` 消息（Hy-MT3 官方明确无默认 system prompt）。
+- **固定规则前缀放在最前**（约 400 tokens 的严格 JSON 结构锁定、ID 原样、占位符原样、数值化学式保留、图/表编号不变、背景禁译规则），把可变的背景/术语表/输入 JSON 放在最后，使 `llama-server` 槽位 LCP 前缀缓存能跨批次命中固定指令部分。
+- 采用官方结构化数据（JSON）与术语指令格式：`glossary` 键值对只放用户确认的术语（最高优先级），候选术语单独标记 `glossary_reference` 供参考；背景放在 `background` 字段并明确严禁翻译。
+- 采样参数用官方推荐：`temperature=0.7`、`top_p=0.6`、`top_k=20`、`repetition_penalty=1.05`，同时开启 `response_format={"type":"json_object"}` 约束 JSON 语法（若服务不支持自动降级重试）。
+
+### 占位符保护与译后校验（基于真实失败迭代）
+
+- 占位符仅保护 `__AC0__` 格式的高价值不可变内容：引用 `[1]`、`[12, 15]`、`(Smith et al., 2023)`、`Smith et al. (2023)`、DOI、URL、邮箱、代码片段、文件路径、LaTeX 公式和专业全大写缩写。独立 `formula` 块与 `reference` 条目直接保留原文。路径匹配带前置非字母数字边界（`(?<![A-Za-z0-9])`）且拒绝全单字符段斜杠链，避免把 `RGB/D/T` 模态标签里的 `/D/T` 误识别为路径造成相邻双占位符。
+- **不把普通数字全部替换成占位符**（真实测试发现密集占位符会破坏句法导致主句漏译），改为**译后校验**：
+  - 所有占位符在模型输出中必须原样且**各恰好出现一次**，恢复后无残留异常标记。
+  - 提取源句所有数值（去千分位逗号、Decimal 归一化、兼容上标数字）检查译文计数不缺失，同时接受等价中文量级表达（如 `1,250,000` ↔ `125万`，并在提示词中优先引导阿拉伯数字原样保留）。
+  - 多字母化学式/型号标识（含数字且至少两个字母，如 `H2O`、`CO2`、`CH4`）检查原样出现；单字母页码标签如 `P1`、`T2` 不强制逐字。
+  - 检查未翻译成中文（无汉字或英文重叠率极高）。
+- **重试策略**：批量失败只把失败/遗漏的句子放入下一轮重试（已成功句子绝不重复请求）；反馈错误原因给模型修正；多轮失败则二分拆分批次，顽固单句最后走 Hy-MT3 原生**纯文本单句直译提示词**（无 JSON 包装）再经同样严格校验。若带占位符单句直译仍反复失败，再执行**无占位原文直译兜底**（占位符只是内部辅助，不将其作为最后失败的根源），该兜底跳过占位符比对但仍严格校验无残留 `__AC`、中文可译性、全部数值、化学式/型号以及原文 URL/DOI/数字引用编号逐字存在；只有全部防线都失败才将该句标为 `failed`，坏输出绝不写入 `final_translation` 覆盖可用旧译文。
+
+## 5. 后台任务队列与人工锁保证
+
+`worker.py` 在 FastAPI lifespan 启动两个 asyncio 循环（解析队列、翻译队列），所有持久化在 SQLite，浏览器关闭不影响后台任务：
+
+- **解析循环**：认领 `parse_jobs` → 后台线程 `parse_pdf`（通过 `_active_ops` 计数纳入维护门闸）→ 单事务原子写库 → 创建翻译任务并立即 `notify_work_changed()` 唤醒翻译循环（上传接口也主动调用唤醒，无 1 秒轮询延迟）。
+- **翻译循环**：每次只认领一个 `queued` 任务（优先级、创建时间排序）。选页查询 `pages.status IN ('pending','failed') AND sentence_count>0 ORDER BY priority DESC, page_number ASC` 按页码顺序混排挑选（避免第 6–8 页失败后排在第 9–13 页后面）；其中 `failed` 页只有在仍含非人工 `pending/translating/failed` 句且每个 `(document_id, page_number)` 在一轮任务内自动补跑次数未达上限（2 次）时才重选（防止顽固句无限死循环，人工点击“重试失败页”走 `pending` 不受该计数限制；若失败页已无未完结句则直接重算其完成状态）：
+  0. **页前自动保留预处理**：进页先扫描本页非人工待翻/失败句，`kind='formula'`、`is_dense_numeric_data(source_text)`（≥8 个数字 token 且小写单词 ≤4 的实验数值行）或 `preserve_references` 开启时的 `looks_like_reference_entry`（如 `[Houlsby et al., 2019] ...` 文献条目）直接 UPDATE 为 `preserved`（`final_translation = source_text`），不送 LLM，根除数字表与作者名单引发的“未翻译成中文”重试风暴。
+  1. 页标记 `translating` 并立即广播 `page.status`。
+  2. 每批开始前检查任务是否仍 `running`（用户暂停/回收站取消立即中止）、磁盘/内存保护阈值（`psutil.virtual_memory().available`）。标记本批待翻句为 `translating`（CAS 条件 `is_manually_edited=0` 且未完成）。
+  3. 调用 `TranslationEngine` 翻译。传输/进程错误 `ModelError`（offline/crash/timeout）触发最多 3 次 `restart_after_crash` 自动恢复；仍失败则任务置为 `paused` + `pause_reason='model_offline'`（**不判页面内容失败**），所有在飞未完成句回置 `pending`。
+  4. 成功结果通过 `ReaderService.save_machine_result` 在**数据库写事务内再次读取最新行**原子更新（见下），坏句标失败并继续页内其他句与后续页面——**单句/单页失败不会导致整篇中断**。
+  5. **每批落盘后立即刷新实时进度**：在轻量写事务中重算当前页 `completed_sentences` 与全篇 `documents.translated_sentences`（仅按当前页/文档索引计数，不重扫全库页面），更新任务心跳并广播带 `partial_batch: true` 的 `page.updated`，使阅读器页内计数、右栏已译句子和资料库进度实时增长而不必等整页收尾。
+  6. 每完成一页汇总页面状态为 `completed` 或 `failed`、调用 `recompute_document_stats` 全量对齐计数、发布 `page.updated` 与 SSE。全部待翻页处理完后统一结算任务 `completed`（无失败页）或 `failed`（列出失败页数并保留所有已完成内容）。
+- **恢复与自动继续**：
+  - 启动 `recover_interrupted_state()` 把遗留 `running` 任务、`translating` 页和未完成 `translating` 句恢复为 `queued`/`pending`（`is_manually_edited=1` 的绝不动，已完成句子保持 `completed` 不重翻），下次循环自动从断点继续。
+  - 正常优雅退出（SIGTERM）取消 worker 任务并把运行中任务标回 `queued`。
+  - 因模型/内存自动暂停（`pause_reason IN ('model_unavailable','model_offline','low_memory')`）的任务每 8 秒检查恢复条件（低内存需恢复到阈值 1.3 倍才重启），模型安装/自检成功通过 `model_manager.on_ready` 回调立即恢复；**用户手动暂停（`pause_reason='user'`）永不自动恢复**。
+  - **手动停止模型的语义**：用户在设置中点击“停止模型”时 `ModelManager` 记录 `user_stopped_manually=True`，后台新任务不会立刻违背用户意愿把模型重新拉起，而是暂停排队等待；用户再次点击“启动模型”（或重启应用后自动预热开启）时清除该标记并自动继续排队任务。备份/迁移内部停模型使用 `stop_server(manual=False)`，不改变用户意图标记。
+
+### 人工修改永不被覆盖的原子 CAS（`save_machine_result`）
+
+每个句子保存机器结果时在同一写事务中执行：
+
+- 若文档已不存在或 `deleted_at` 非空（用户在模型推理期间移入回收站/删除）→ 丢弃本次结果不写库（`skipped_deleted`）。
+- 若 `is_manually_edited=1`，或请求开始时记录的 `revision` 与当前 `revision` 不同（说明推理期间用户在另一窗口做了新编辑）→ **只更新 `machine_translation` 列，绝不修改 `edited_translation`、`final_translation` 与 `is_manually_edited`**，并在 `edit_history` 记录一条 `machine_background`（注明已保留人工修改）。
+- 仅在句子非人工锁定且版本未变（或用户在重译弹窗明确点击覆盖且版本未变）时才更新 `final_translation`。
+- 所有状态在单事务提交后广播 SSE，因此“先读再写”之间没有任何并发窗口可以覆盖人工修改。
+
+## 6. 单实例隔离、GLM-OCR 图标签识别与版式保持渲染引擎
+
+### 6.1 数据目录独占实例锁（`instance_guard.py`）
+
+- 每个后端在 lifespan 最先执行 `DataDirInstanceGuard.acquire(listen_port)`：对 `{data_dir}/.at-backend.lock` 加 `fcntl.flock(LOCK_EX|LOCK_NB)`，随后原子写 `instance-info.json`（`pid/port/data_dir/started_at`）。抢锁失败立即抛 `InstanceLockError`，在 `worker.start()`、任务恢复或模型启动**之前**退出（uvicorn 退出码非 0），绝不修改数据库。
+- 锁获取后的启动步骤整体包在 `try/except/finally` 中：启动中途失败或正常退出都会 `instance_guard.release()` 释放文件锁并清理自己写的 `instance-info.json`。
+- `resolve_actual_listen_port` 优先解析 `sys.argv --port`（与真实监听端口一致，而非配置默认值）。
+- `start.sh` 与 `scripts/instance_query.py` 启动前查询同库 `instance-info.json` 并访问 `/api/health` 验证存活与身份，健康则直接复用打开浏览器退出；`scripts/dev.mjs` 同样复用已有健康后端（只起 Vite，设 `AT_BACKEND_PORT` 代理过去，关闭时不杀非自己拉起的后端）。
+- **数据目录迁移锁重绑**：`instance_guard` 注册进 `data_manager.extra_rebinders`，`rebind_paths` 采用事务式切换——先在新目录 `acquire` 拿到新锁，再释放旧目录锁 fd 并清理旧 `instance-info.json`；任一步失败恢复原目录路径与旧锁 fd（不依赖 `Path.root`，显式区分 `Path` 与 `AppPaths`）。
+
+### 6.2 GLM-OCR 本地识别服务（`ocr_service.py`）
+
+- 职责分工：**GLM-OCR 只负责识别文字内容，不负责检测文字框位置**（实测直接输入整图做自由 OCR 会漏框/串行）。因此插图内标签分两条互补通路：
+  - **矢量标签**（PDF 自带文字层的图内文字）：直接读取原 PDF 行坐标与原文，不需要 OCR 识别原文（OCR 易把小字号斜体识错，原生文字层 100% 准），只需 LLM 翻译后原位回填。
+  - **光栅位图标签**（烘焙在图片像素里的英文）：用 **RapidOCR `text_det`** 检测候选文字四边形（纯 CPU onnxruntime 推理），跳过与任何原 PDF 矢量行重叠 >5% 的框避免双画；裁剪放大后交 **GLM-OCR** 逐框识别。
+- GLM-OCR 权重：官方 `ggml-org/GLM-OCR-GGUF` 的 `GLM-OCR-Q8_0.gguf`（950,433,408 B）与 `mmproj-GLM-OCR-Q8_0.gguf`（484,403,648 B），硬编码官方 SHA-256 校验，`resolve_files()` 原地复用 `{models_dir}/ocr` 或 `.data/models/ocr`。
+- 实测确定的 llama.cpp `b13623` 启动参数（不可随意加 KV 量化或 Flash Attention，否则多模态输出乱码/横线）：`-m <gguf> --mmproj <mmproj> --host 127.0.0.1 --port <随机端口> -c 8192 -np 1 -b 512 -ub 256 --flash-attn off -fit off --api-key <随机密钥> --no-webui -ngl 99`。
+- 识别请求：固定提示词 `"Text Recognition:"`、`temperature=0.0`，输出 `---` 或空视为无文字过滤；串行 `_op_lock` 保护请求与进程状态，避免与加载互斥锁嵌套死锁。
+- **按需加载与闲置卸载**：首次需要识别时拉起独立 `llama-server`（与 Hy-MT3 翻译进程完全分离），`_idle_watch_loop` 每 30s 检查一次，超过 `idle_unload_seconds=180` 秒未使用自动停止 OCR 子进程释放约 1.5GB 内存；后端 lifespan 退出时显式 `ocr_service.shutdown()`。
+
+### 6.3 版式保持译文页引擎（`layout_service.py`）
+
+- **内容流擦除而非白块覆盖**：在原 PDF 页（`pymupdf.open` 后 `load_page`，内存中修改，绝不写回用户 PDF）上，对目标译文行加 `add_redact_annot(rect 外扩 x±2.4pt / y±0.6pt, fill=False, cross_out=False)`，一次 `apply_redactions(images=PDF_REDACT_IMAGE_NONE, graphics=PDF_REDACT_LINE_ART_NONE, text=PDF_REDACT_TEXT_REMOVE)`。
+  - 只从内容流移除文本绘制指令，**不画白底、不删图片像素、不动彩色虚线框/箭头/矢量图形**；外扩保证斜体字包围盒完整落入被删除（避免斜体残字）。
+- **保留孤岛互斥切分**：可译行排除 `is_math`（公式编号 `(12)`、独立数学行；含 `∈`/`×` 尺寸符号但带充足英文实词/连接词的散文句不判数学）、`is_email`、`is_author`、`pres_line_set`（参考文献/保留句/公式行框）、`in_table_set`（数字密集行簇与吸收表头）以及 `fig_line_idx_set`（近图块短矢量图标签行）——最后这一项与 `figure_labels_geom` **严格互斥**，同一物理行绝不可能既被标签层认领又被正文单元认领。保留行既不擦除也不绘制覆盖，原公式样式与作者邮箱因此 100% 保持原样。正文 `preserved_emails` 中的邮箱字符串会从中文里剥离以免重复显示。
+- **精确字体与基线绘制**：`page.insert_text((x, y_baseline), line, fontname=..., fontfile=..., fontsize=...)` 逐行写基线。正文与标题统一用笔画均匀的黑体 `STHeiti Medium.ttc`（标题/标签 `FHead`、正文复用同字体资源，Songti 仅作回退；细横宋体缩小采样易出锯齿，Hiragino CFF 在 MuPDF 下无法子集化会嵌入 11MB 全字库，均已实测排除），未翻译原文回退用内置 Times `"tiro"`。导出 PDF 用 `subset_fonts()` 子集嵌入（实测子集增量约 150KB）。
+- **图区标签**：图片碎片按 70pt 间距聚成大图簇，下边界对齐图注 `Figure N:` 顶边；矢量短标签（≤48 字符、非数学非图注、字号 ≤10.5）按**原单行**存 `figure_labels`（`origin='vector'`），在**原行基线 `origin_y`** 单行居中画中文（不劈开中文词）；OCR 标签采样边缘像素底色 `bg_color` 画底块盖字后框内居中写中文，绘制前做重叠面积 >0.22 去重。标签翻译经 `protect_text` 保护缩写 → JSON 批量 → 3 轮补漏 + 单句非 JSON 直译兜底。纯全大写缩写标签直接保留原文。
+- **单一排版真源 `_compute_unit_layout`（槽位确定性排版）**：对带 `slot_info` 的正文单元，直接在 `_attach_slots` 为该单元分配的去重原始行槽位基线上排版——用 `_wrap_lines_fast`（进程级字符/词单位宽缓存，数学上与 `wrap_lines` 等价）二分查找最大字号使换行数 `k ≤ 槽位数 m`，再均匀选取互不相同的槽位并限制字号使相邻基线间距满足字形框最小净距；极端 `k > m` 窄槽回退按槽位基线跨度均匀铺开且永不截断文本。非槽位标签/基线单元沿用字号步进缩号与 `use_baseline` 单行适配。`_draw_fitted` 与 `_compute_group_boxes` 都调用它，因此**有译文与槽位的单元绝不因“放不下”被丢弃，原始英文行也不残留**。
+  - `_compute_group_boxes` 用非空白字符流偏移把每个绘制行映射回各 `group_id` 的字符区间（`group_ids` 中的 `g__rN` 多段键统一归并回规范 `g`），计算**该组在本行实际绘制的子行矩形**，因此 `translated_boxes[gid]` 精确到每个组画出来的中文子行（同行共享或用户拆分的不同组各有独立不重叠矩形）。
+  - **合并式碰撞抛光**：定稿前对所有槽位单元两两检查实际绘制行框相交（高 ≥2 且宽 ≥3），若相交则把两个单元的 `group_ids`、`sentence_ids` 与不相交 `redact` 合并为一单并重新构建槽位，单元数严格递减保证有限步收敛到零重叠。共享物理行的引导句/后续句由“组补全”挂入同一 `group_ids`（原文与译文按各自字符段拆框）。跨页句在起始页与续页通过 `_slice_zh_for_page` 按各页源文本长度比例在中文标点附近无缝切分（`continuations` 生成 `cont-<sid>` 条目），起始页与续页悬停均可见完整译文。
+  - **两遍精准擦除**：第一遍常规外扩 redact 擦除后，用 `rawdict` 扫描中心点仍落在目标擦除行内的幸存字符（MuPDF 对多重叠 quad 偶发漏删跨框上下标字形），按连续目标字符段成组、互不重叠矩形再擦一次。`is_email` 邮箱行识别覆盖 `{a, b}@domain` 花括号组合；`pres_line_set` 与表格区 `in_table_set`（数字密集行簇吸收紧邻表头/箭头行）作为保留孤岛不擦不画，表注/图注正常翻译；`_clean_zh_text` 与翻译入库双重剥离 C0/C1 控制字符（杜绝 `U+001A` 显示成方框）；`is_non_sentence_label` 把 `GAP Sigmoid Conv Conv` 等短技术表头自动保留原文，不再因“未翻译”误杀拖垮整页。
+- **缓存与失效**：几何使用**线程安全有界内存缓存**（`OrderedDict` + `RLock`，最多 16 页，键为 `parse_sig + _page_text_sig + LAYOUT_ENGINE_REV`），键中的文本签名覆盖 `final_translation/translation_status/custom_translation/标签译文`，任何正文编辑、标签修改、状态变化或版式引擎版本升级都会立即换键重算；所有入口（`get_page_meta`、`render_translated_page_image`、`_render_sync`、`schedule_ocr_for_page`、`_sync_vector_labels_to_db`）通过传入/命中同一 `geom` 把原先单次请求 7–8 次的几何重复计算降为最多 1 次。`_render_sync` 在 `_RENDER_SEMAPHORE(2)` 内做双检磁盘缓存并在锁内读取 `psig` 保证文件名与字节内容严格一致。成品译文页 JPEG 按 `_page_text_sig` + `dpi` 缓存到 `cache/translated_pages/`；首次请求若 `ocr_needed` 或存在未译标签则后台调度 OCR/标签翻译，完成后广播 `page.layout_updated` SSE。
+- **版式对照双页 PDF**：`GET /api/documents/{id}/export/layout-pdf` → `build_dual_layout_pdf` 为每页新建宽 `w*2+28`、高 `h` 的横版页，左 `show_pdf_page` 嵌入原页，右嵌入经 `_apply_translations_to_page` 处理的译文页，使用户下载的 PDF 与阅读器效果一致。
+
+## 7. 前端阅读器：双页版式对照、整体缩放与悬停/点击分离
+
+### 原始 PDF 渲染与逐句精确坐标
+
+- `GET /api/documents/{id}/pages/{n}/image?dpi=` 用 PyMuPDF 渲染原页 JPEG（质量 85，`BoundedSemaphore(2)` 限并发），`dpi` 允许范围 **72–320**（覆盖放大到 200%+ 所需的 230/300 DPI，修复了原先上限 200 导致放大请求 422 的缺陷），磁盘缓存于 `{data_dir}/cache/pages/`，带 ETag 与 304 支持；数据管理的“清理导出缓存”同时清理该目录。
+- `GET /api/documents/{id}/pages/{n}` 返回 `sentence_bboxes`（按原词坐标对齐 + 阅读顺序 `rank` 单调约束 + 字符区间互斥 `claimed` 消歧，同页重复短语如 4 个 `MoCo Pre-trained` 各自落在唯一位置）、`translated_boxes`（精确组子行框）、`figure_labels` 与 `layout_flags`。
+
+### 连续滚动与缩放视图（`ReaderPage` + `ReaderPagePair`）
+
+- 单一滚动容器 `data-testid="continuous-reader-scroll"` 渲染全部 `<section data-page-section={n}>`（`ReaderPagePair`）：左 `data-testid="pdf-page-{n}"`（原页 JPEG）、右 `data-testid="trans-page-{n}"`（版式译文页 JPEG），两页固定同宽同高 `aspectRatio: pageW/pageH`，连续向下滚动免翻页。**图片挂载采用当前可见页 ±2 页的邻近窗口**（外加 `selectedPage` 搜索/目录选中页），窗口外页面只渲染精确等比例占位框不挂载 `<img>`——避免一次并发请求全篇几十张重型版式图占满浏览器 HTTP/1.1 每源 6 条连接（SSE 长连接还占 1 条）导致缩放/API 请求排队饿死，同时避免无关页提前触发 OCR/标签任务。跳转目标页在 `scrollToRow` 入口立即更新 `currentVisiblePage` 使目标图立刻开始加载。SSE `partial_batch` 的右图重渲按每页 3.2s 节流，整页完成替换计时器及时刷新。窄屏容器内横向滚动（`overflow-auto`），不产生整页级横向溢出。
+- **缩放（精确鼠标位置锚定）**：`zoom` 状态（`1.0` 为适应宽度），`pageCssWidth = fitPageWidth * zoom`；DPI 按 `ceil((pageCssWidth * devicePixelRatio * 72 / pdfW * 1.25) / 10) * 10` 计算并夹在 `150–300` 区间（下限 150 保证 100% 适应宽度时约 1.85 倍超采样避免小字摩尔纹发虚，1.25 倍系数保证缩放时 DPI 单调上升）。所有缩放入口（`⌘/Ctrl + wheel` 触控板捏合、`−/+` 按钮、`⌘/Ctrl + ±/0`、比例下拉）统一走 `zoomTo`：缩放前找到鼠标下（或鼠标最后停留页面位置/视口中心）左页元素的 PDF 相对比例坐标 `(relX, relY)` 并记录屏幕锚点 `(clientX, clientY)`，在 `useLayoutEffect` 中 DOM 已按新尺寸渲染后、绘制前精确换算新 `scrollLeft/scrollTop` 使同一 PDF 点仍位于原屏幕锚点——居中 `mx-auto` 布局下也不漂移（实测 `Ctrl+滚轮` 漂移 0.365pt、`+` 按钮 0.151pt）。
+
+### 阅读模式（退出编辑模式）、复制与超链接
+
+- 工具栏 `toggle-edit-mode` 切换 `editMode`（默认 `true` 编辑模式点击弹 `PageEditPopover`）。切到阅读模式立即关闭编辑弹窗（`PageEditPopover` 也支持 document 级 Esc 关闭，兼容尚未聚焦 textarea 的情况且防输入法组词误触）。
+- 后端 `DocumentService.page_text_spans_and_links` 在 `GET /pages/{n}` 返回 `text_spans`（原 PDF 文本层 span 的 `text/bbox/size/baseline`，按顶 y 与 x 排序）与 `links`（`page.get_links()` 的 `bbox`、`uri`、`target_page`）。
+- 阅读模式下左页渲染 `pdf-selectable-layer`（固定 PDF 点尺寸容器 + `transform: scale(pageCssWidth/pageW)`，内部透明 `<span>` 按坐标绝对定位，选中时 `::selection` 蓝色半透明高亮），用户可直接鼠标拖选 `⌘C` 复制原文；拖选过程 `e.buttons !== 0` 抑制 hover 更新、选区非空时不触发点击气泡。链接覆盖层 `<a>` 阅读模式下 `pointer-events: auto`（外链 `target="_blank" rel="noopener noreferrer"`，内链 `preventDefault` 调 `scrollToRow` 跳页），编辑模式 `pointer-events: none` 不挡编辑。右页点击句子弹出只读气泡 `read-view-popover`（clipboard API + fallback 复制译文，绝不进入编辑）。
+- **不闪白换图**：`SmoothPageImage` 内部用 `new Image()` 预加载新 URL，`onload` 后才切换 `<img src>`，加载失败做 3 次递增退避重试，并暴露 `data-target-src` 供测试观测目标分辨率。
+
+### 悬停看译文、点击才编辑
+
+- `findTargetOnPage`：屏幕坐标按页面显示尺寸换算为 PDF 点坐标，`findHitBBox` 在容差内选**面积最小**的包含矩形——右页优先匹配图标签 `fl:{label_id}` 再匹配 `translated_boxes`（精确组子行框），左页只匹配 `sentence_bboxes`（绝不混用右页坐标兜底）。
+- **悬停**：`onMouseMove` 经 `requestAnimationFrame` 节流更新 `hover`（含 `leftRects`、`rightRects`、`mainText` 译文），当 `highlight_active` 开启时双页画 `tone="hover"` 框并渲染 `hover-translation-tooltip` 浮窗，不打开编辑框。
+- **点击**：`handleClickPoint` 设置 `editState` 打开 `PageEditPopover`。SVG 高亮框统一使用**原生 `fillOpacity` / `strokeOpacity` 内联 style**（`hover` 0.14 石板灰、`selected` 0.10 蓝、`editing` 0.11 琥珀色实线描边），绝不依赖 Tailwind 斜杠透明度类（曾因非标准 `/18` 不生成 CSS 导致 SVG 默认纯黑填充盖住文字），也**不使用 `stroke-dasharray`**（非均匀 viewBox 缩放叠加 `<img>` 层时 Chrome/Skia 虚线描边光栅化会产生密集黑带伪影，已最小复现证实并规避）；正在编辑的目标自动从 `selected`/`hover` 高亮中去重，保证同一区域只叠一层。
+- `PageEditPopover` 复用 `useSentenceEditor` Hook（`draftRef/savedRef/revRef` 镜像、防抖自动保存、输入法 composition 保护、失败重试、本地草稿恢复、409 冲突处理），支持撤销/历史/恢复机翻/重译（保留人工选择弹窗）/拆分/合并下一句/还原逐句；图标签编辑走 `PATCH /api/documents/{id}/figure-labels/{label_id}`。`HistoryModal`、`SplitDialog` 复用 `ReaderDialogs`。高亮关联通过 `computeLinkedGroupIds` 对“组 ↔ 源句 ID”做 BFS，与数组顺序无关。
+
+## 8. 备份、恢复与数据目录迁移
+
+### 维护门闸（`DataManager._maintenance`）
+
+备份、恢复、迁移统一通过同一个异步维护上下文执行：
+
+1. 拒绝在模型下载/安装/切换进行中启动维护。
+2. 设置 `maintenance_active=True` → 中间件对新的非状态查询 API 返回 503 `DATA_MAINTENANCE`（前端自动等待重试），开始 API 写入计数跟踪并等待在途写入归零。
+3. `worker.enter_maintenance()` 暂停领取新任务/批次并等待在飞模型批次完成（默认最多 120 秒）。
+4. 需要时停止模型子进程释放 mmap。维护结束后 `finally` 恢复 worker 并清除标志，SSE 广播通知前端。
+
+### 备份
+
+- SQLite 官方在线备份 API `Connection.backup()` 写入快照数据库（不是直接复制正在写的 WAL 文件）→ 快照库 `integrity_check` → 按快照库中文献清单复制对应 PDF（新并发上传的文献不在快照内也不会混入，保证 DB 与 PDF 集合严格一致）→ 逐文件流式复制计算 SHA-256 → 写 `manifest.json`（文件路径、大小、SHA-256、各表行数、DB SHA-256）→ 打包（PDF 用 `ZIP_STORED` 免二次压缩、DB 与清单用 `ZIP_DEFLATED`）→ `ZipFile.testzip()` CRC 全检 → 原子改名 `.part` 为 `.zip`。
+
+### 恢复（带自动回滚）
+
+- 先在数据目录内暂存目录完整解压与验证：拒绝 `..`、绝对路径、反斜杠与符号链接（防 Zip Slip）；限制条目数、总解压量与压缩比（防 Zip Bomb）；DB 与每个 PDF 重算 SHA-256 对比清单；`integrity_check` 与外键检查；验证数据库引用的每一个 PDF 都在备份内且行数一致；转换为无 WAL 依赖的独立库。
+- 通过全部验证后才动原数据：在维护门闸内先生成一份 `pre-restore` 安全备份 zip（保留在 `backups/`）→ 用精确移动标志位把原 DB/WAL 与原 `pdfs/` 移入同级 `rollback` 目录（同卷 `rename` 原子）→ 把已验证的新 DB 与 `pdfs/` 原子就位 → 对新库做实时完整性与记录数复检。
+- 任何步骤出错只删除本次放置的新文件、只搬回本次移走的旧文件（绝不盲删原有目录），回滚完成后抛错说明；同时磁盘上还有 `pre-restore` 备份 zip 双保险。
+
+### 数据目录迁移（默认保留安全副本，可选验证后移入废纸篓）
+
+1. 严格校验目标：绝对路径、非 `/` 或家目录本身、与当前数据目录不相同也不互相嵌套、不存在或为空目录、父目录可写。计算预计复制总量并检查目标所在文件系统剩余空间（预留 15%+300MB）。
+2. 在目标父目录创建同级暂存目录 `.{name}.at-migrating-<uuid>`（保证与目标同一文件系统可原子 rename）→ 用 SQLite backup 写一致快照 DB → 流式复制并哈希全部 PDF、（可选）模型 GGUF 与本地 llama.cpp 运行时 → 检查暂存 DB 完整性与各表行数和迁移前静止计数完全一致 → 独立二次重读磁盘哈希全部暂存文件。
+3. 暂存目录原子 `os.replace` 到目标路径 → 在真实目标路径再次复检数据库完整性与各表行数、PDF 存在与大小。
+4. **以上全部通过后才切换**：原子写位置指针 JSON（写临时文件 + `fsync` + `os.replace`）→ 切换 `db.path` 与各服务 `paths` → 读取新位置 DB 验证行数与 PDF 可读。切换完成后运行时所有路径（含模型与实例锁）全部绑定到新目录。
+5. 切换若异常：原子恢复旧指针字节内容并恢复旧 `db.path`/`paths`，原位置文件从未被移动或修改过，100% 完好；清理失败的目标副本与暂存目录。成功时旧目录默认作为安全备份保留在原处（程序不再读写），返回字段 `old_location_preserved=True`、`old_moved_to_trash=False`。
+6. **可选 `trash_old=True`（请求体 `MigrationRequest.trash_old`）**：在 `_maintenance` 上下文退出（模型/运行时在新位置恢复）后执行 `_move_old_root_to_trash`——硬性检查新路径非旧路径子目录、`self.paths.root` 与 `self.db.path` 已指向新目录、拒绝系统级路径后，把旧目录经 `os.rename`（跨卷回退 `shutil.move`）原子移入 `_macos_trash_dir()`（`~/.Trash`，测试 monkeypatch 该函数到临时目录，绝不碰真实废纸篓），文件名带时间戳防重名。返回 `old_moved_to_trash=True`、`old_location_preserved=False`、`trash_path`，`message` 明确说明可在废纸篓恢复或清倒释放空间。若废纸篓移动失败只记录提示、不回滚已成功的新目录切换。
+
+### 物理行合并、全页阅读流句框与确定性槽位版式（layout_service / pdf_parser / document_service）
+
+- **物理视觉行合并 `merge_visual_line_dicts`**：LaTeX PDF 常把上下标/数学符号拆成不同 `line` 甚至不同 `block`（如 `F x` 与 `β is...`、`4.4.4` 与小型大写标题）。解析器、`layout_service` 与 `page_sentence_bboxes` 共用同一合并器（按主文字基线 `origin_y` 聚类 + 水平重叠/章节编号间距条件，严禁跨栏合并），保证 `mlines` 在三处完全一致；块 `bbox` 取非空 span 紧框并集，消除块间纵向重叠。块内标题行（编号标题、已知章节名、大字号短行，排除纯数字与小写正文换行）拆成独立 heading 子块，图区域内短标签块不进入正文段落与跨页合并；`References` 与首条文献同块时拆出独立标题，`reference` 草稿按 `[n]` 与 `[Author, year]` 标签逐条拆分。
+- **全页阅读流 `page_sentence_bboxes`**：以合并物理行在 `order_page_blocks` 阅读顺序下拼接成单一全页 alnum 流，词框由原子序 span 直接构造（保证词序与解析器文本 100% 一致且同行多句词框互不重叠）；按页内 `segment_text` 精确优先匹配，部分命中用区间桥接覆盖首尾整句所有行，结果缓存键含句框文本签名哈希。
+- **确定性槽位排版 `layout_service`**：物理行按最大重叠面积归属唯一句子与 `gkey`（同行拆分组共享一个候选单元），再切分为严格物理连续段（段内不得夹保留行/其他组行，跨栏断开；多段中文按比例在标点处切分），跨页续句从 `continuations` 生成 `cont-<sid>` 条目按页比例切分译文。单元 `redact` 与 `group_ids` 天然两两不相交，不经过并框合并；`_compute_unit_layout` 对这些单元直接在各自已擦除的原始行槽位基线上排版（二分字号拟合使换行数 ≤ 槽位数，`min_dy` 间距约束字号上限，文本 100% 绘制不截断），配碰撞合并抛光（碰撞单元合并其不相交槽位与 `group_ids`）与最终规范组名对账（杜绝任何路径丢组或重复组）。`_wrap_lines_fast` 用进程级字符单位宽度缓存替代重复 MuPDF `text_length` C 调用，单页几何从数秒降至百毫秒级。矢量图标签与正文行严格互斥（图标签须近 `image_info` 图块且在图区内），同步时清理非人工陈旧矢量标签并继承同原文译文、保留人工标签。
+
+## 9. 安全与隐私设计
+
+- FastAPI 仅绑定 `127.0.0.1`；中间件检查 `Host` 头只允许本机主机名（防 DNS 重绑定），对非 GET 请求检查 `Origin` 必须为本机源（防恶意网页跨站 POST 本地服务），CORS 仅允许本机正则来源且不携带凭据。
+- `llama-server` 同样只绑 `127.0.0.1` 随机端口，并传入每次启动随机生成的 `--api-key`，客户端带 `Authorization: Bearer` 调用；无密钥的外部请求返回 401（已在真实模型测试中验证）。
+- 存储文件名由 UUID 决定，原始文件名仅用于展示与下载头（经过控制字符与分隔符清理，响应头使用 RFC 5987 `filename*=UTF-8''` 编码）。读取/删除 PDF 时通过 `ensure_within` 校验解析路径必须位于当前 `pdfs/` 目录内。
+- 数据库完整性在启动时检查，异常时不静默覆盖，返回明确备份恢复提示；磁盘满 (`SQLITE_FULL`) 映射为 HTTP 507 友好提示。

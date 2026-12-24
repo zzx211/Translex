@@ -1,0 +1,45 @@
+/** @type {import('tailwindcss').Config} */
+export default {
+  darkMode: ["class"],
+  content: ["./index.html", "./src/**/*.{ts,tsx}"],
+  theme: {
+    extend: {
+      colors: {
+        bg: "var(--bg)",
+        desk: "var(--desk)",
+        surface: "var(--surface)",
+        "surface-subtle": "var(--surface-subtle)",
+        "surface-hover": "var(--surface-hover)",
+        border: "var(--border)",
+        "border-strong": "var(--border-strong)",
+        ink: "var(--text)",
+        secondary: "var(--text-secondary)",
+        muted: "var(--text-muted)",
+        primary: "var(--primary)",
+        "primary-hover": "var(--primary-hover)",
+        "on-primary": "var(--on-primary)",
+        accent: "var(--accent)",
+        "accent-hover": "var(--accent-hover)",
+        "accent-soft": "var(--accent-soft)",
+        "accent-border": "var(--accent-border)",
+        danger: "var(--danger)",
+        "danger-soft": "var(--danger-soft)",
+        warning: "var(--warning)",
+        "warning-soft": "var(--warning-soft)",
+      },
+      boxShadow: {
+        paper: "0 1px 1px rgba(26, 38, 50, 0.04), 0 3px 8px -2px rgba(26, 38, 50, 0.07), 0 22px 44px -24px rgba(26, 38, 50, 0.26)",
+        "paper-dark": "0 2px 4px rgba(0, 0, 0, 0.5), 0 24px 48px -20px rgba(0, 0, 0, 0.65)",
+        soft: "0 8px 24px -12px rgba(26, 38, 50, 0.18), 0 1px 3px rgba(26, 38, 50, 0.06)",
+        modal: "0 24px 64px -16px rgba(18, 26, 34, 0.28), 0 4px 16px -4px rgba(18, 26, 34, 0.1)",
+        focus: "0 0 0 3px var(--accent-soft)",
+      },
+      fontFamily: {
+        sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', '"SF Pro Text"', '"PingFang SC"', '"Hiragino Sans GB"', '"Segoe UI"', '"Noto Sans CJK SC"', 'sans-serif'],
+        serif: ['"Iowan Old Style"', '"Palatino Linotype"', 'Palatino', '"Songti SC"', 'STSong', 'Georgia', 'serif'],
+        mono: ['"SF Mono"', 'Menlo', 'Monaco', 'Consolas', 'monospace'],
+      },
+    },
+  },
+  plugins: [],
+};
