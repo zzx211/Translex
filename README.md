@@ -55,11 +55,11 @@ Translex parses PDFs with geometry + fixed `sentence_id` bindings and paints Chi
 |---|---|---|
 | Stack | SwiftUI + AppKit + PDFKit + embedded Python sidecar | React 18 + TypeScript + Tailwind + FastAPI |
 | Rendering | Both pages are **vector PDFs drawn by PDFKit** (razor-sharp at any zoom, ~0.45 ms document open) | Original PDF pages + vector-positioned text overlays |
-| Multi-tasking | **Multi-tab documents** with pin / close / overflow menu, hover on 文献库 to quick-switch | Tabs/tabs-in-library navigation, SSE live updates |
+| Multi-tasking | **Multi-tab documents** with pin / close / overflow menu, hover on 文献库 to quick-switch | Library navigation & quick switcher, SSE live progress and translations |
 | Settings | **Identical 6-tab settings** (5 on Intel) | **Identical 6-tab settings** (5 on Intel) |
 | Delivery | Build a lightweight `.app` / `.dmg` with embedded Python 3.12 — **no Python, backend or database install needed by end users** | `./start.sh` auto-creates `.venv`, installs deps (domestic PyPI mirrors first) and builds frontend |
 
-Both share the **exact same** Python translation engine, SQLite database format, protection rules, data-directory pointer and backup/migration pipeline.
+Both share the **exact same** Python translation engine, SQLite database format, protection rules, data-directory pointer and backup/migration pipeline. They also resolve the **same data directory** via `~/.academic-translator/data-location.json` and can **share one running backend sidecar** on that data directory (discovered via `instance-info.json`): if a healthy backend is already running, the native app attaches to it rather than starting a duplicate backend.
 
 ---
 
@@ -155,6 +155,15 @@ Check : placeholders / literal spans restored verbatim -> 0 missing, numbers & D
 
 ## Quick Start
 
+### Upgrading from an older build
+
+If you used an earlier build of this project, note these intentional breaking changes:
+
+- **Default translation route is now OPUS-MT (`ct2_nmt`)**: ~80 MB CTranslate2 int8 CPU inference, no `llama-server` needed. In the **本地大模型** route, **PLaMo 3 0.8B** is the default local model (`Hy-MT3 1.8B Q8_0` remains selectable).
+- **Glossary / terminology-table feature was removed**: on first launch, any legacy `glossary_terms` table rows are exported to a CSV under `<data_dir>/backups/glossary_terms_removed_backup_*.csv` before dropping the table. Your translations and manual edits are never touched.
+- **Settings were unified to 6 tabs** (5 on Intel): old **本地模型** is now split into **本地机翻**, **本地大模型** and **第三方 API**; old **数据管理** is now **数据与存储**. In the browser client, theme and hover-highlight controls moved from settings into the reader toolbar **显示** menu. Style (`academic`/`natural`) and font-size/line-height sliders were removed.
+- **OCR is now opt-in and default off on all three routes**: earlier auto-OCR behavior is disabled by default. Enable OCR independently inside each route's collapsed **高级设置** if you want bitmap label recognition; native vector labels never need OCR.
+
 ### Option A — Native macOS App (SwiftUI + PDFKit)
 
 - **Apple Silicon (`arm64`)** full package and **Intel (`x86_64`)** package are supported.
@@ -211,7 +220,19 @@ On macOS Finder you can also double-click **`start.command`** / **`stop.command`
 | **Local LLM runtime** (optional) | `llama.cpp` (`llama-server`, `b13623`) | GitHub release · **MIT** | Downloads **gh-proxy.com → ghproxy.net → GitHub**; listens only on `127.0.0.1` with random API key. Not bundled in lightweight apps |
 | **Optional figure OCR** (off by default) | **GLM-OCR Q8_0** + `mmproj` (`ggml-org/GLM-OCR-GGUF`) | [Hugging Face](https://huggingface.co/ggml-org/GLM-OCR-GGUF) · **MIT** | Downloads into `<data_dir>/models/ocr/` on demand (~1.43 GB), auto-unloads when idle; non-Intel only |
 
-Model weights are **downloaded on demand into your data directory's `models/` folder**, never committed to Git and never bundled into the lightweight `.app`.
+Model weights are **downloaded on demand**, never committed to Git and never bundled into the lightweight `.app`. Active `<data_dir>` is decided by `~/.academic-translator/data-location.json` (or `ACADEMIC_TRANSLATOR_DATA_DIR` override). Files placed manually in the matching folders below are reused in place when size/SHA-256 match — never downloaded twice:
+
+```text
+<data_dir>/
+├── models/
+│   ├── ct2/opus-mt-en-zh-ct2-int8/   # OPUS-MT default NMT (config.json, model.bin, vocabs; ~80 MB)
+│   ├── plamo-3-translate-0.8b-Q4_K_M.gguf  # PLaMo GGUF in <data_dir>/models/ root
+│   ├── Hy-MT3-1.8B-Q8_0.gguf         # Optional Hy-MT3 GGUFs in models/ root
+│   └── ocr/                         # Optional GLM-OCR weights (GLM-OCR-Q8_0.gguf + mmproj)
+└── runtime/
+    ├── llama.cpp/llama-server       # On-demand local LLM engine (non-Intel only)
+    └── ocr-python/                  # On-demand OCR Python runtime (~205 MB, non-Intel only)
+```
 
 ### Development mode (hot reload)
 
@@ -296,7 +317,7 @@ npm run test:native
 # equivalent to: ./native-macos/scripts/run_tests.sh
 ```
 
-All native tests use **isolated temporary data directories** and scripted/mock providers (never touching your real library or spawning real user-model downloads).
+Test locations: `backend/tests/` (pytest), `frontend/src/test/` (Vitest) and `native-macos/Tests/` + `native-macos/scripts/run_tests.sh` (Swift suites & bundle verification). Legacy browser E2E scripts (`e2e/`) are **kept out of the open-source software distribution**. All included suites use **isolated temporary data directories** and scripted/mock providers (never touching your real library or downloading multi-GB user models). Native Swift tests and `./native-macos/scripts/run_tests.sh` require Xcode or Command Line Tools and the repo `.venv` Python.
 
 ---
 
@@ -309,6 +330,7 @@ All native tests use **isolated temporary data directories** and scripted/mock p
 │   │   ├── api/                 # HTTP routes: core library, reader, system/model/data/diagnostics
 │   │   ├── services/            # Parser, protection, translator, NMT (CT2), model manager, layout, OCR, export, data
 │   │   ├── schema.sql, db.py    # SQLite schema & transactional access
+│   │   ├── assets/              # Bundled pre-subset fast CJK font (cjk_fast_base.ttf, ~6.4 MB)
 │   │   ├── config.py, events.py # Data-dir pointer config & SSE broker
 │   │   └── main.py, asgi.py     # App assembly & ASGI entrypoint
 │   └── tests/                   # Pytest suites
@@ -325,7 +347,7 @@ All native tests use **isolated temporary data directories** and scripted/mock p
 │   ├── scripts/                 # build_app.sh, run_tests.sh
 │   ├── Tests/                   # Swift & Python test suites, bundle verification scripts
 │   └── Translex.xcodeproj/      # Xcode project (or build via scripts/build_app.sh)
-├── scripts/                     # start.sh, stop.sh, doctor.py, dev.mjs, instance_query.py
+├── scripts/                     # start.sh, stop.sh, doctor.py, dev.mjs, instance_query.py, build_cjk_fast_font.py (dev font generator)
 ├── docs/                        # User guide, architecture, install, third-party licenses & README assets
 ├── start.sh / stop.sh           # Launchers wrapping scripts/
 ├── start.command / stop.command # Double-click macOS Finder launchers
@@ -343,7 +365,9 @@ All native tests use **isolated temporary data directories** and scripted/mock p
 | Safe data migration | **设置 → 数据与存储 → 迁移数据目录** performs copy → SHA-256 &amp; SQLite verification → atomic pointer switch. Old directory kept intact by default (optional move to macOS Trash, never hard-deleted). |
 | Pure local network boundary | OPUS-MT runs in-process on CPU. Local `llama-server` binds strictly to `127.0.0.1` with a random API key. Network is only used for on-demand model/engine/dependency downloads (SHA-256 verified). |
 | Third-party API network boundary | Sentence text (with literal protections) is sent **to the third-party endpoint you configure** for translation. Use local routes for strictly confidential manuscripts. |
+| API keys &amp; local secrets | Third-party API keys are stored **only in local SQLite** and never returned in plaintext to the UI or settings API (only a `*_key_set` flag is exposed). Local `llama-server` uses a random in-memory API key per launch. |
 
 - **Source code license:** [AGPL-3.0](LICENSE) — Copyright (c) 2026 zzx211. Note that `PyMuPDF` is licensed under AGPL-3.0 (or commercial from Artifex); open-source distribution and derivative works must comply with AGPL-3.0.
 - **Third-party components &amp; model weights:** see [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md). OPUS-MT weights are Apache-2.0; GLM-OCR weights are MIT; Hy-MT3 weights are Apache-2.0; **PLaMo 3 Translate weights are under the [PLaMo Community License](https://plamo.preferredai.jp/info/plamo-community-license-en)** (please review its terms for your use case). Model weights are not redistributed in this repository.
+- **Bundled font notice:** `backend/app/assets/cjk_fast_base.ttf` (bundled with source and app bundles) is a pre-subset font (~8,000 glyphs) generated from macOS `STHeiti Medium.ttc` for fast PDF rendering; rare characters fall back to your local system font. It is derived from an Apple system font — review font licensing before commercial redistribution of binaries (details in [Third-Party Licenses](docs/THIRD_PARTY_LICENSES.md)).
 - **Further docs:** [User Guide](docs/USER_GUIDE.md) · [Architecture](docs/ARCHITECTURE.md) · [Installation](docs/INSTALL.md) · [Native README](native-macos/README.md)

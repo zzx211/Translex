@@ -55,11 +55,11 @@ Translex 用几何坐标 + 固定 `sentence_id` 绑定解析 PDF，把中文**�
 |---|---|---|
 | 技术栈 | SwiftUI + AppKit + PDFKit + 内嵌 Python 侧车 | React 18 + TypeScript + Tailwind + FastAPI |
 | 阅读渲染 | 左右两页都是 **PDFKit 矢量直绘 PDF**（任意放大倍率锐利，打开文档约 0.45 ms） | 原页 PDF 图像 + 原坐标矢量文字覆盖层 |
-| 多文档切换 | **多文献标签栏**：固定 / 关闭 / 溢出菜单；鼠标悬停「文献库」快速切换最近文献 | 文献库与阅读器导航，SSE 实时进度与译文更新 |
+| 多文档切换 | **多文献标签栏**：固定 / 关闭 / 溢出菜单；鼠标悬停「文献库」快速切换最近文献 | 文献库导航与快速切换，SSE 实时进度与译文更新 |
 | 设置页 | **完全一致的 6 栏目设置**（Intel 为 5 栏） | **完全一致的 6 栏目设置**（Intel 为 5 栏） |
 | 交付形态 | 可打内嵌独立 Python 3.12 的轻量 `.app` / `.dmg`——**用户不需要安装任何 Python、后端或数据库** | `./start.sh` 自动创建 `.venv`、装依赖（国内 PyPI 镜像优先）并构建前端 |
 
-两端共用**同一套**后端翻译引擎、SQLite 数据库结构、保护规则、数据位置指针以及备份/迁移管线。
+两端共用**同一套**后端翻译引擎、SQLite 数据库结构、保护规则、数据位置指针以及备份/迁移管线。两端都通过 `~/.academic-translator/data-location.json` 找到**同一个数据目录**，并且可以**共用同一个已在运行的后端侧车**（通过 `instance-info.json` 自动发现并接管复用）：如果本机已有一个健康的后端服务在跑，原生 App 会直接接入它，不会重复起第二个后端进程。
 
 ---
 
@@ -155,6 +155,15 @@ LLM    : ... shown in Figure 1, respectively __AC0__ __AC1__ via __AC2__.   (OPU
 
 ## 快速开始
 
+### 从旧版本升级注意（重要变更）
+
+如果你之前用过早期版本，以下是有意的破坏性调整：
+
+- **默认翻译路线改为 OPUS-MT 机翻（`ct2_nmt`）**：约 80 MB CTranslate2 int8 纯 CPU 推理，无需启动 `llama-server`。本地大模型（`llama`）路线的默认型号改为 **PLaMo 3 0.8B**（仍可选 `Hy-MT3 1.8B Q8_0`）。
+- **词库（术语表）功能已彻底移除**：首次启动时若检测到旧的 `glossary_terms` 表，会先自动把全部旧词条导出到 `<数据目录>/backups/glossary_terms_removed_backup_*.csv` 再删除数据表。你的译文和人工修改记录**绝不受影响**。
+- **设置统一为 6 个栏目**（Intel 版为 5 栏）：旧的「本地模型」页拆分为「本地机翻」「本地大模型」「第三方 API」；旧的「数据管理」改名为「数据与存储」。浏览器版的「主题」与「悬停联动高亮」开关从设置里移到了阅读器顶部工具栏的 **「显示」菜单**。已删掉 `学术严谨/自然流畅` 文体选择与字号/行距等无效滑块。
+- **OCR 改为默认全关、按路线独立开启**：早期版本自动跑图内 OCR 的行为已关闭。若你需要位图文字识别，请到对应路线页面底部折叠的 **高级设置** 里单独开启并下载组件；原生矢量图标签永远直接翻译、不需要 OCR。
+
 ### 方式 A —— 原生 macOS 应用（SwiftUI + PDFKit）
 
 - 支持 **Apple Silicon (`arm64`)** 完整版与 **Intel (`x86_64`)** 精简版。
@@ -211,7 +220,19 @@ LLM    : ... shown in Figure 1, respectively __AC0__ __AC1__ via __AC2__.   (OPU
 | **可选大模型推理引擎** | `llama.cpp`（`llama-server`，`b13623`） | GitHub Release · **MIT** | 默认 **gh-proxy.com → ghproxy.net → GitHub**；只监听 `127.0.0.1` 带随机密钥；轻量 App 不打包它 |
 | **可选图内 OCR**（默认全关） | **GLM-OCR Q8_0** + `mmproj`（`ggml-org/GLM-OCR-GGUF`） | [Hugging Face](https://huggingface.co/ggml-org/GLM-OCR-GGUF) · **MIT** | 按需下载到 `<数据目录>/models/ocr/`（约 1.43 GB），闲置自动卸载；仅非 Intel 版可用 |
 
-模型权重全部**按需下载到你数据目录的 `models/` 里**，绝不提交到 Git，也绝不塞进轻量安装包。
+模型权重全部**按需下载**，绝不提交到 Git，也绝不塞进轻量安装包。当前活跃 `<数据目录>` 由指针文件 `~/.academic-translator/data-location.json` 决定（或环境变量 `ACADEMIC_TRANSLATOR_DATA_DIR` 指定）。手动把匹配文件放进下面对应目录，只要字节大小与 SHA-256 匹配就会**原地复用、绝不重复下载**：
+
+```text
+<数据目录>/
+├── models/
+│   ├── ct2/opus-mt-en-zh-ct2-int8/   # OPUS-MT 默认机翻模型（config.json、model.bin、词表等，约 80 MB）
+│   ├── plamo-3-translate-0.8b-Q4_K_M.gguf  # PLaMo GGUF（放在 models/ 根目录下）
+│   ├── Hy-MT3-1.8B-Q8_0.gguf         # 可选 Hy-MT3 GGUF（也放在 models/ 根目录下）
+│   └── ocr/                         # 可选 GLM-OCR 权重（GLM-OCR-Q8_0.gguf + mmproj）
+└── runtime/
+    ├── llama.cpp/llama-server       # 按需下载的本地大模型推理引擎（仅非 Intel 版）
+    └── ocr-python/                  # 按需下载的 OCR Python 运行库（约 205 MB，仅非 Intel 版）
+```
 
 ### 开发模式（热更新）
 
@@ -296,7 +317,7 @@ npm run test:native
 # 等价于：./native-macos/scripts/run_tests.sh
 ```
 
-所有原生与后端测试都使用**独立临时数据目录**与 mock/脚本模型提供方，绝不触碰你的真实文献库，也不会下载真实用户模型权重。
+测试目录分布：`backend/tests/`（pytest 测试）、`frontend/src/test/`（Vitest 测试）、`native-macos/Tests/` 与 `native-macos/scripts/run_tests.sh`（Swift 测试与安装包验证）。历史遗留的浏览器旧 E2E 脚本（`e2e/`）**不包含在开源软件分发中**。上述所有测试都使用**独立临时数据目录**与 mock/脚本模型提供方，绝不触碰你的真实文献库，也不会下载数 GB 的真实模型。运行 Swift 测试与 `run_tests.sh` 需要 Xcode 或 Command Line Tools，以及仓库内创建好的 `.venv` Python。
 
 ---
 
@@ -309,6 +330,7 @@ npm run test:native
 │   │   ├── api/                 # HTTP 路由：文献库、阅读器、模型与系统/数据/诊断
 │   │   ├── services/            # 解析、保护、翻译、NMT(CT2)、模型管理、版式、OCR、导出、数据管理
 │   │   ├── schema.sql, db.py    # SQLite 表结构与事务封装
+│   │   ├── assets/              # 内嵌的预子集化快路径中文字体（cjk_fast_base.ttf，约 6.4 MB）
 │   │   ├── config.py, events.py # 数据位置指针配置与 SSE 总线
 │   │   └── main.py, asgi.py     # FastAPI 装配与 ASGI 入口
 │   └── tests/                   # pytest 测试集
@@ -325,7 +347,7 @@ npm run test:native
 │   ├── scripts/                 # build_app.sh、run_tests.sh
 │   ├── Tests/                   # Swift 与 Python 测试及安装包验证脚本
 │   └── Translex.xcodeproj/      # Xcode 工程（也可用 scripts/build_app.sh 直接构建）
-├── scripts/                     # start.sh、stop.sh、doctor.py、dev.mjs、instance_query.py
+├── scripts/                     # start.sh、stop.sh、doctor.py、dev.mjs、instance_query.py、build_cjk_fast_font.py（开发期字体子集生成脚本）
 ├── docs/                        # 使用手册、架构说明、安装指南、第三方许可证与 README 配图
 ├── start.sh / stop.sh           # 转发到 scripts/ 的启动壳脚本
 ├── start.command / stop.command # macOS 双击启动/停止脚本
@@ -343,7 +365,9 @@ npm run test:native
 | 安全迁移数据目录 | **设置 → 数据与存储 → 迁移数据目录** 执行“复制 → SHA-256 与 SQLite 完整性校验 → 原子切换位置指针”，默认完整保留旧目录（可选移入 macOS 废纸篓，绝不直接硬删）。 |
 | 纯本地模式网络边界 | OPUS-MT 在进程内 CPU 运行；本地 `llama-server` 严格只监听 `127.0.0.1` 并带随机密钥。网络仅用于按需下载模型/引擎/依赖包（均做 SHA-256 校验）。 |
 | 第三方 API 模式网络边界 | 启用第三方 API 时，带字面量保护的句子文本会发送到你配置的第三方接口去翻译。严格保密稿件请使用纯本地路线。 |
+| API 密钥与本地机密 | 第三方 API 密钥**只保存在本机 SQLite 数据库**，接口返回设置时只给「是否已存密钥」标记、永不回传明文，界面也不回显。本地 `llama-server` 使用每次启动随机生成的内存密钥。 |
 
 - **源码许可证**：[AGPL-3.0](LICENSE) —— Copyright (c) 2026 zzx211。核心 PDF 解析库 `PyMuPDF` 采用 AGPL-3.0（或向 Artifex 购买商业许可），因此开源分发与衍生作品须遵循 AGPL-3.0。
 - **第三方组件与模型权重许可证**：见 [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md)。OPUS-MT 权重为 Apache-2.0；GLM-OCR 权重为 MIT；Hy-MT3 权重为 Apache-2.0；**PLaMo 3 Translate 权重采用 [PLaMo Community License](https://plamo.preferredai.jp/info/plamo-community-license-en)**（使用前请阅读其官方条款）。本仓库不再分发任何模型权重文件。
+- **内嵌字体说明**：`backend/app/assets/cjk_fast_base.ttf`（随源码与安装包分发）是从 macOS `STHeiti Medium.ttc` 预子集化生成（约 8,000 字形）的快路径字体；超出字符集的罕见字会在本机回退读取系统字体。该字体源自 Apple 系统字体，若将二进制安装包用于商业再分发请先确认字体授权条款（详见 [第三方许可证说明](docs/THIRD_PARTY_LICENSES.md)）。
 - **更多文档**：[使用手册](docs/USER_GUIDE.md) · [架构说明](docs/ARCHITECTURE.md) · [安装指南](docs/INSTALL.md) · [原生客户端说明](native-macos/README.md)
