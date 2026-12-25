@@ -1,5 +1,14 @@
 # 安装与部署说明（macOS）
 
+## 从旧版本升级注意
+
+如果你之前用过早期版本，以下是有意的破坏性调整：
+
+- **默认翻译路线改为 OPUS-MT 机翻（`ct2_nmt`）**：约 80 MB CTranslate2 int8 纯 CPU 推理，无需启动 `llama-server`。本地大模型（`llama`）路线的默认型号改为 **PLaMo 3 0.8B**（仍可选 `Hy-MT3 1.8B Q8_0`）。
+- **词库（术语表）功能已彻底移除**：首次启动时若检测到旧的 `glossary_terms` 表，会先自动把全部旧词条导出到 `<数据目录>/backups/glossary_terms_removed_backup_*.csv` 再删除数据表。你的译文和人工修改记录**绝不受影响**。
+- **设置统一为 6 个栏目**（Intel 版为 5 栏）：旧的「本地模型」页拆分为「本地机翻」「本地大模型」「第三方 API」；旧的「数据管理」改名为「数据与存储」。浏览器版的「主题」与「悬停联动高亮」开关从设置里移到了阅读器顶部工具栏的 **「显示」菜单**。已删掉文体选择与字号/行距等无效滑块。
+- **OCR 改为默认全关、按路线独立开启**：早期版本自动跑图内 OCR 的行为已关闭。若需要位图文字识别，请到对应路线页面底部折叠的 **高级设置** 里单独开启并下载组件；原生矢量图标签永远直接翻译、不需要 OCR。
+
 ## 1. 支持范围与客户端选择
 
 - **操作系统**：macOS 14.0 及以上。
@@ -93,6 +102,60 @@ cd /你的路径/translation
 - **位图文字 OCR 默认关闭**：三条路线各自的 `ocr_enabled_*` 默认均为 `False`。需要你到 **对应路线页面的折叠「高级设置」**（例如 `设置 → 第三方 API → 高级设置`）单独打开「启用本路线的图内文字识别」并点击「预下载所需组件 / 下载所需组件」手动下载后才会启用；**未开启、未点击下载时绝不会自动下载 OCR 组件**。Intel 版没有此面板与能力。
 - 下载内容：OCR 运行库组件（约 205 MB，存数据目录，App 内不含 onnxruntime）与 GLM-OCR 权重（`GLM-OCR-Q8_0.gguf` 950,433,408 B 与 `mmproj-GLM-OCR-Q8_0.gguf` 484,403,648 B，合计约 1.43 GB，存于数据目录 `models/ocr/`），均做官方固定 SHA-256 校验。
 - GLM-OCR 子进程固定使用 `-c 8192 -np 1 -b 512 -ub 256 --flash-attn off -fit off -ngl 99` 与随机 `--api-key` 启动，按需拉起，闲置约 **180 秒**自动停止释放内存。
+
+### 模型规格、许可证与存储目录
+
+| 角色 | 模型 | 来源与许可证 | 说明 |
+|---|---|---|---|
+| **默认正文机翻** | **OPUS-MT en→zh CT2 int8**（`Zoowr/opus-mt-en-zh-ct2-int8`，基座 `Helsinki-NLP/opus-mt-en-zh`） | [Hugging Face](https://huggingface.co/Zoowr/opus-mt-en-zh-ct2-int8) · **Apache-2.0** | 约 80 MB、纯 CPU；默认 **hf-mirror → Hugging Face**，逐文件固定 SHA-256 |
+| **llama 默认大模型** | **PLaMo 3 Translate 0.8B `Q4_K_M`**（`pfnet/plamo-3-translate-0.8b-GGUF`） | [Hugging Face](https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF) · **PLaMo Community License** | 0.57 GB、约占内存 0.8 GB、速度快；已调优 PFML3 学术提示与字面量校验；默认 **ModelScope → hf-mirror → HF** |
+| **可选高精度大模型** | **Hy-MT3 1.8B `Q8_0` / `Q4_K_M`**（`tencent/Hy-MT3-1.8B-GGUF`） | [Hugging Face](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) · **Apache-2.0** | 1.91 GB / 1.35 GB；默认 **ModelScope → hf-mirror → HF** |
+| **可选大模型推理引擎** | `llama.cpp`（`llama-server`，`b13623`） | GitHub Release · **MIT** | 默认 **gh-proxy.com → ghproxy.net → GitHub**；只监听 `127.0.0.1` 带随机密钥；轻量 App 不打包它 |
+| **可选图内 OCR**（默认全关） | **GLM-OCR Q8_0** + `mmproj`（`ggml-org/GLM-OCR-GGUF`） | [Hugging Face](https://huggingface.co/ggml-org/GLM-OCR-GGUF) · **MIT** | 按需下载到 `<数据目录>/models/ocr/`（约 1.43 GB），闲置自动卸载；仅非 Intel 版可用 |
+
+模型权重全部**按需下载**，绝不提交到 Git，也绝不塞进轻量安装包。当前活跃 `<数据目录>` 由指针文件 `~/.academic-translator/data-location.json` 决定（或环境变量 `ACADEMIC_TRANSLATOR_DATA_DIR` 指定）。手动把匹配文件放进下面对应目录，只要字节大小与 SHA-256 匹配就会**原地复用、绝不重复下载**：
+
+```text
+<数据目录>/
+├── models/
+│   ├── ct2/opus-mt-en-zh-ct2-int8/   # OPUS-MT 默认机翻模型（config.json、model.bin、词表等，约 80 MB）
+│   ├── plamo-3-translate-0.8b-Q4_K_M.gguf  # PLaMo GGUF（放在 models/ 根目录下）
+│   ├── Hy-MT3-1.8B-Q8_0.gguf         # 可选 Hy-MT3 GGUF（也放在 models/ 根目录下）
+│   └── ocr/                         # 可选 GLM-OCR 权重（GLM-OCR-Q8_0.gguf + mmproj）
+└── runtime/
+    ├── llama.cpp/llama-server       # 按需下载的本地大模型推理引擎（仅非 Intel 版）
+    └── ocr-python/                  # 按需下载的 OCR Python 运行库（约 205 MB，仅非 Intel 版）
+```
+
+### 原生安装包构建、DMG 打包与跨机运行
+
+构建内嵌 Python 3.12 运行时的轻量安装包（新电脑双击即用，无需预装 Python/后端/数据库）：
+
+```bash
+# Apple Silicon 轻量包（输出：native-macos/dist/Translex.app）
+./native-macos/scripts/build_app.sh --bundle-runtime --out dist
+
+# Intel x86_64 轻量包（输出：native-macos/dist-intel/Translex.app）
+./native-macos/scripts/build_app.sh --bundle-runtime --arch x86_64 --out dist-intel
+
+# 生成 DMG 安装镜像
+hdiutil create -volname "Translex" -srcfolder native-macos/dist/Translex.app -ov -format UDZO native-macos/dist/Translex-arm64.dmg
+hdiutil create -volname "Translex" -srcfolder native-macos/dist-intel/Translex.app -ov -format UDZO native-macos/dist-intel/Translex-Intel-x86_64.dmg
+```
+
+`build_app.sh` 直接用 `swiftc` 编译 Swift（Xcode 或 Command Line Tools 均可，最低部署目标 macOS 14.0），嵌入可搬迁 Python 3.12 并按「阿里云 → 清华 → PyPI」镜像顺序安装后端依赖，清理 `__pycache__` 并做本机 ad-hoc 签名。也可用 Xcode 打开 `native-macos/Translex.xcodeproj` 运行（非内嵌构建会自动向上定位仓库 `backend/` 与 `.venv`）。
+
+**跨机分发签名说明**：本机 ad-hoc 签名没有 Apple Developer ID 证书，公开分发推荐 Developer ID + 公证：
+
+```bash
+./native-macos/scripts/build_app.sh --bundle-runtime --sign "Developer ID Application: ..." --notarize
+```
+
+如果把本机 ad-hoc 包拷到另一台 Mac，在拖入 `/Applications` 后执行一次去隔离属性即可正常双击：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Translex.app
+```
 
 ## 5. 数据存放位置与代码分离
 

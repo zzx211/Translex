@@ -55,6 +55,24 @@ PRAGMA busy_timeout = 30000;
 
 ## 3. PDF 解析与跨页合并管线
 
+### 翻译工作流五阶段概览
+
+Translex 不把 PDF 粗暴抽成纯文本翻完再重新流式排版，而是把翻译绑定在**几何坐标与句子 ID** 上。完整管线图见 [pipeline.svg](readme-assets/pipeline.svg)。
+
+| 阶段 | 具体做法 | 为什么能保住「一一对应」与「不该翻的不翻」 |
+|---|---|---|
+| **1. 结构化版面解析** | PyMuPDF 两遍读取：识别页眉页脚、正文中位字号与栏间沟槽，双栏按「先左后右」排序；断词连字符还原、跨页断句合并（`sentence_page_refs` 记录各页片段）。块分类为正文、公式、参考文献、图注、列表等。 | 每句在解析时就有固定 `sentence_id`、精确行框与 **1:1 `alignment_groups`**——不是翻完再拿字符串相似度硬凑。 |
+| **2. 不可译项先行保护** | 整单元 `preserved`（公式、参考文献等，参考文献由 `preserve_references` 控制）不进模型；保护范围覆盖代码、URL、DOI、邮箱、LaTeX 与引用标签。普通数字留在自然语境送译，改为译后校验，避免塞满占位符破坏语法。 | 引用、DOI、URL、公式与参考文献不会被模型改写成破碎句子。 |
+| **3. 三条翻译路线，同一管线** | **OPUS-MT（默认）：** `segment_text_for_nmt` 把受保护字面量硬切出去，只把纯文本片段交给 CTranslate2 int8 在 CPU 上翻译（beam 1/2/4），译后原样拼回。**本地大模型（`llama_cpp`）：** PLaMo 走官方 PFML3 提示格式直连补全接口（`temperature=0`、紧凑 `max_tokens`、连字符清洗与字面量校验、默认 4 路并发）；Hy-MT3 走规则前缀缓存 + JSON 批次输出。**第三方 API：** OpenAI 兼容 `/v1/chat/completions`（`httpx`）。 | 三条路线互不污染 OCR 开关与常驻进程；切换由统一的释放规则显式管理。 |
+| **4. 译后强校验与分层重试** | 每批校验：① 受保护字面量/占位符恰好出现一次且无残留；② 数值一致（Decimal 归一化，兼容 `125万` ↔ `1,250,000`）；③ 化学式/型号代码原样保留；④ 确实译成中文（防英文原样退回）。只有坏句进入下一轮重试（拆小批 → 无 JSON 纯文本单句直译兜底）；坏输出绝不覆盖可用旧译文。 | 截断、幻觉、漏数值或英文冒充在进入页面前就被拦下。 |
+| **5. 原位回填与 CAS 人工锁** | 在 PDF 内容流上只删可译文字指令（`images=NONE, graphics=NONE`、`fill=False`），图片与矢量箭头像素级保留；中文按紧凑原行槽位二分适配字号、零重叠检查，按真实非空白绘制字符偏移算出 `translated_boxes`。入库同一事务重读 `is_manually_edited` 与 `revision`。 | 悬停高亮与画面像素严格一致，译文不压公式，后台重译永远不碰人工终稿。 |
+
+```text
+原文   : ... shown in Figure 1, respectively (Vaswani et al., 2017) [1] via https://arxiv.org/abs/1706.03762.
+LLM    : ... shown in Figure 1, respectively __AC0__ __AC1__ via __AC2__.   (OPUS-MT：字面量直接切出，只送正文片段)
+校验   : 占位符/字面量区间逐一原样还原 -> 0 遗漏，数值与 DOI 完整
+```
+
 `backend/app/services/pdf_parser.py`：
 
 1. 两遍读取（用 `load_page` 逐页读取并及时释放页面对象，从不渲染整页位图，内存占用低）：
@@ -257,3 +275,39 @@ PRAGMA busy_timeout = 30000;
 - `llama-server` 同样只绑 `127.0.0.1` 随机端口，并传入每次启动随机生成的 `--api-key`，客户端带 `Authorization: Bearer` 调用；无密钥的外部请求返回 401（已在真实模型测试中验证）。
 - 存储文件名由 UUID 决定，原始文件名仅用于展示与下载头（经过控制字符与分隔符清理，响应头使用 RFC 5987 `filename*=UTF-8''` 编码）。读取/删除 PDF 时通过 `ensure_within` 校验解析路径必须位于当前 `pdfs/` 目录内。
 - 数据库完整性在启动时检查，异常时不静默覆盖，返回明确备份恢复提示；磁盘满 (`SQLITE_FULL`) 映射为 HTTP 507 友好提示。
+
+## 10. 项目目录结构（开源软件分发内容）
+
+```text
+.
+├── backend/                     # FastAPI 后端（Python）
+│   ├── app/
+│   │   ├── api/                 # HTTP 路由：文献库、阅读器、模型与系统/数据/诊断
+│   │   ├── services/            # 解析、保护、翻译、NMT(CT2)、模型管理、版式、OCR、导出、数据管理
+│   │   ├── schema.sql, db.py    # SQLite 表结构与事务封装
+│   │   ├── assets/              # 内嵌的预子集化快路径中文字体（cjk_fast_base.ttf，约 6.4 MB）
+│   │   ├── config.py, events.py # 数据位置指针配置与 SSE 总线
+│   │   └── main.py, asgi.py     # FastAPI 装配与 ASGI 入口
+│   └── tests/                   # pytest 测试集（随开源分发，可独立运行）
+├── frontend/                    # React 18 + TypeScript + Vite + Tailwind（浏览器客户端）
+│   ├── src/
+│   │   ├── pages/               # LibraryPage、ReaderPage、SettingsPage
+│   │   ├── components/          # Shell、reader/*、settings/*（路线面板、OCR 面板、切换弹窗）、ui/*
+│   │   ├── context/ lib/        # 全局状态、API 客户端、providerSwitch 纯函数规则
+│   │   └── test/                # Vitest 单测与两端一致性测试
+│   └── dist/                    # 生产构建（由后端托管，不进 Git）
+├── native-macos/                # 纯原生 macOS 客户端（SwiftUI + AppKit + PDFKit）
+│   ├── Translex/                # Swift 源码（Views、State、Networking、Sidecar、Core、Models）
+│   ├── packaging/               # Info.plist、entitlements、AppIcon
+│   ├── scripts/                 # build_app.sh、run_tests.sh
+│   ├── Tests/                   # Swift 与 Python 测试及安装包验证脚本
+│   ├── docs/screenshots/        # 原生 README 与项目 README 引用的原生截图
+│   └── Translex.xcodeproj/      # Xcode 工程（也可用 scripts/build_app.sh 直接构建）
+├── scripts/                     # start.sh、stop.sh、doctor.py、instance_query.py、dev.mjs、build_cjk_fast_font.py
+├── docs/                        # 使用手册、架构说明、安装指南、第三方许可证与 README 配图
+├── start.sh / stop.sh           # 转发到 scripts/ 的启动壳脚本
+├── start.command / stop.command # macOS 双击启动/停止脚本
+└── package.json                 # 根目录快捷命令
+```
+
+> 注：历史旧浏览器 E2E 脚本与宣传素材不在本开源软件目录结构内。
