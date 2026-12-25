@@ -60,6 +60,13 @@ cd /你的路径/translation
 5. 运行 `scripts/doctor.py` 检查系统、内存、磁盘、数据目录可写性以及 SQLite `integrity_check` 与 `foreign_key_check`。
 6. 启动 FastAPI 服务（生产模式下直接托管前端静态文件与 SPA 路由）。
 
+### 原生 macOS App 的运行方式与「为什么进程里看到 `.venv`」
+
+- **两种原生包形态**：
+  1. **内嵌运行时轻量包**（`./scripts/build_app.sh --bundle-runtime --out dist` 产出的 `dist/Translex.app`）：包内自带 Python 3.12 运行时与 `backend` 代码，拖到 `/Applications` 后双击即用，**新电脑不需要预装 Python、后端或数据库**。首次运行只需在「设置 → 本地机翻」下载约 80 MB 的 OPUS-MT 机翻模型（或等首次翻译自动下载）即可开始翻译；下载第三方 API 也可直接使用。
+  2. **非内嵌开发包**（直接运行 `./scripts/build_app.sh` 不带 `--bundle-runtime` 产出的 `build/Translex.app`）：包内只有 Swift 可执行文件，运行时向上查找源码仓库的 `backend/` 与 `.venv/bin/python`——因此**只用于源码开发机，拷到别的干净电脑无法独立启动侧车**。
+- **侧车复用规则**：同一数据目录（由 `~/.academic-translator/data-location.json` 指针或环境变量决定）同一时间只允许一个后端侧车持有 `.at-backend.lock`。若你先在终端跑了 `./start.sh`（占用 `translation_Data` 的 `.venv` 侧车），再打开原生 App，原生 App 会**直接复用**这个已在运行的侧车，而不是另起一个内嵌侧车；此时你看到的 uvicorn 进程路径就是 `.venv/bin/python`，这是正常复用而非打包没生效。想验证/使用内嵌 Python 运行时，先退出原生 App 并停止外部后端（`./stop.sh` 或终端 Ctrl+C），再单独打开原生 App 即可。
+
 ## 4. 模型就绪、首次引导与三条路线
 
 默认开箱即用：全新数据目录下 `model.provider` 默认是 **`ct2_nmt`（OPUS-MT 本地机翻）**，并默认开启 `nmt_auto_download`（首次翻译时若未安装自动下载约 80 MB 机翻模型并自检）。

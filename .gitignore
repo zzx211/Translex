@@ -17,6 +17,7 @@ frontend/dist/
 .dev-data/
 e2e/artifacts/
 e2e/.run*/
+e2e/.scripts-run/
 *.gguf
 *.part
 test-results/
@@ -28,9 +29,8 @@ playwright-report/
 .idea/
 .vscode/
 
-# Local promo-film QA verification frames (kept locally only)
-promo-film/Page5_Live_After_Fix.jpg
-promo-film/Scene05_Verified_Frame.jpg
+# Independent marketing repository (managed by its own .git inside marketing/)
+/marketing/
 
 # Native macOS app build artifacts
 native-macos/build/

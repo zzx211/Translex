@@ -110,6 +110,12 @@ PRAGMA busy_timeout = 30000;
 
 ## 5. 后台任务队列与人工锁保证
 
+### 回收站软删除与永久删除（跨原生与浏览器一致的后端语义）
+
+- **移入回收站（软删除）**：`DELETE /api/documents/{id}`（默认 `permanent=false`）或批量 `action="trash"`：写入 `deleted_at` 与 `pre_trash_status`，取消该文献处于 `queued/running/paused` 的翻译任务与排队解析任务，**不删除数据库行与磁盘 PDF**。原生与 Web 前端在移入回收站时会自动关闭该文献打开的阅读标签页。
+- **恢复**：`POST /api/documents/{id}/restore`（或批量 `restore`）：仅对 `deleted_at` 非空的行生效，清空 `deleted_at` 并将状态恢复为 `paused`（未解析完则 `not_started`）；若 `parse_status == "ready"` 自动确保有排队任务可继续补翻。
+- **永久删除**：`DELETE /api/documents/{id}/permanent`（或 `DELETE /api/documents/{id}?permanent=true`、批量 `action="delete_permanently"`）→ 同一事务 `DELETE FROM documents WHERE id=?` 依赖外键 `ON DELETE CASCADE` 级联清除 `pages/sentences/alignment_groups/edit_history/translation_tasks` 等全部关联行，提交后调用 `_remove_files_for_ids` 在 `ensure_within(pdf_dir)` 保护下删除 `pdfs/<id>.pdf` 并清理 `exports/<id>/`，**不可恢复**。前端在确认弹窗通过后才调用该接口；原生 `AppState.permanentlyDeleteDocument` 成功后调用 `closeTabs(forDocId:)` 并刷新列表与侧栏 `librarySummary.trash` 角标。回收站中的文献 `GET /api/documents/{id}` 仍返回详情（`get_row` 默认 `include_deleted=True`，带非空 `deleted_at`），但常规列表查询（`view=all/uncategorized/folder`）不包含它。
+
 `worker.py` 在 FastAPI lifespan 启动两个 asyncio 循环（解析队列、翻译队列），所有持久化在 SQLite，浏览器关闭不影响后台任务：
 
 - **解析循环**：认领 `parse_jobs` → 后台线程 `parse_pdf`（通过 `_active_ops` 计数纳入维护门闸）→ 单事务原子写库 → 创建翻译任务并立即 `notify_work_changed()` 唤醒翻译循环（上传接口也主动调用唤醒，无 1 秒轮询延迟）。
@@ -164,16 +170,18 @@ PRAGMA busy_timeout = 30000;
 - **内容流擦除而非白块覆盖**：在原 PDF 页（`pymupdf.open` 后 `load_page`，内存中修改，绝不写回用户 PDF）上，对目标译文行加 `add_redact_annot(rect 外扩 x±2.4pt / y±0.6pt, fill=False, cross_out=False)`，一次 `apply_redactions(images=PDF_REDACT_IMAGE_NONE, graphics=PDF_REDACT_LINE_ART_NONE, text=PDF_REDACT_TEXT_REMOVE)`。
   - 只从内容流移除文本绘制指令，**不画白底、不删图片像素、不动彩色虚线框/箭头/矢量图形**；外扩保证斜体字包围盒完整落入被删除（避免斜体残字）。
 - **保留孤岛互斥切分**：可译行排除 `is_math`（公式编号 `(12)`、独立数学行；含 `∈`/`×` 尺寸符号但带充足英文实词/连接词的散文句不判数学）、`is_email`、`is_author`、`pres_line_set`（参考文献/保留句/公式行框）、`in_table_set`（数字密集行簇与吸收表头）以及 `fig_line_idx_set`（近图块短矢量图标签行）——最后这一项与 `figure_labels_geom` **严格互斥**，同一物理行绝不可能既被标签层认领又被正文单元认领。保留行既不擦除也不绘制覆盖，原公式样式与作者邮箱因此 100% 保持原样。正文 `preserved_emails` 中的邮箱字符串会从中文里剥离以免重复显示。
-- **精确字体与基线绘制**：`page.insert_text((x, y_baseline), line, fontname=..., fontfile=..., fontsize=...)` 逐行写基线。正文与标题统一用笔画均匀的黑体 `STHeiti Medium.ttc`（标题/标签 `FHead`、正文复用同字体资源，Songti 仅作回退；细横宋体缩小采样易出锯齿，Hiragino CFF 在 MuPDF 下无法子集化会嵌入 11MB 全字库，均已实测排除），未翻译原文回退用内置 Times `"tiro"`。导出 PDF 用 `subset_fonts()` 子集嵌入（实测子集增量约 150KB）。
+- **精确字体、预子集快路径与基线绘制**：`page.insert_text((x, y_baseline), line, fontname=..., fontfile=..., fontsize=...)` 逐行写基线。优先使用仓库内嵌的预子集字体 `backend/app/assets/cjk_fast_base.ttf`（`FFast`，覆盖 GB2312 与常用符号约 8,000 字形，配合进程级 `_CJK_WIDTHS_CACHE` 完整 BMP 字宽表避免重复几十万次 `text_length` C 调用）；超出字符集的罕见字再回退到本机 `STHeiti Medium.ttc`（`FHead`/`FBody`，`Songti` 仅作回退），未翻译原文回退内置 Times `"tiro"`。导出 PDF 统一用 `subset_fonts()` 子集嵌入（实测增量约 150KB）。
 - **图区标签**：图片碎片按 70pt 间距聚成大图簇，下边界对齐图注 `Figure N:` 顶边；矢量短标签（≤48 字符、非数学非图注、字号 ≤10.5）按**原单行**存 `figure_labels`（`origin='vector'`），在**原行基线 `origin_y`** 单行居中画中文（不劈开中文词）；OCR 标签采样边缘像素底色 `bg_color` 画底块盖字后框内居中写中文，绘制前做重叠面积 >0.22 去重。标签翻译经 `protect_text` 保护缩写 → JSON 批量 → 3 轮补漏 + 单句非 JSON 直译兜底。纯全大写缩写标签直接保留原文。
 - **单一排版真源 `_compute_unit_layout`（槽位确定性排版）**：对带 `slot_info` 的正文单元，直接在 `_attach_slots` 为该单元分配的去重原始行槽位基线上排版——用 `_wrap_lines_fast`（进程级字符/词单位宽缓存，数学上与 `wrap_lines` 等价）二分查找最大字号使换行数 `k ≤ 槽位数 m`，再均匀选取互不相同的槽位并限制字号使相邻基线间距满足字形框最小净距；极端 `k > m` 窄槽回退按槽位基线跨度均匀铺开且永不截断文本。非槽位标签/基线单元沿用字号步进缩号与 `use_baseline` 单行适配。`_draw_fitted` 与 `_compute_group_boxes` 都调用它，因此**有译文与槽位的单元绝不因“放不下”被丢弃，原始英文行也不残留**。
   - `_compute_group_boxes` 用非空白字符流偏移把每个绘制行映射回各 `group_id` 的字符区间（`group_ids` 中的 `g__rN` 多段键统一归并回规范 `g`），计算**该组在本行实际绘制的子行矩形**，因此 `translated_boxes[gid]` 精确到每个组画出来的中文子行（同行共享或用户拆分的不同组各有独立不重叠矩形）。
   - **合并式碰撞抛光**：定稿前对所有槽位单元两两检查实际绘制行框相交（高 ≥2 且宽 ≥3），若相交则把两个单元的 `group_ids`、`sentence_ids` 与不相交 `redact` 合并为一单并重新构建槽位，单元数严格递减保证有限步收敛到零重叠。共享物理行的引导句/后续句由“组补全”挂入同一 `group_ids`（原文与译文按各自字符段拆框）。跨页句在起始页与续页通过 `_slice_zh_for_page` 按各页源文本长度比例在中文标点附近无缝切分（`continuations` 生成 `cont-<sid>` 条目），起始页与续页悬停均可见完整译文。
   - **两遍精准擦除**：第一遍常规外扩 redact 擦除后，用 `rawdict` 扫描中心点仍落在目标擦除行内的幸存字符（MuPDF 对多重叠 quad 偶发漏删跨框上下标字形），按连续目标字符段成组、互不重叠矩形再擦一次。`is_email` 邮箱行识别覆盖 `{a, b}@domain` 花括号组合；`pres_line_set` 与表格区 `in_table_set`（数字密集行簇吸收紧邻表头/箭头行）作为保留孤岛不擦不画，表注/图注正常翻译；`_clean_zh_text` 与翻译入库双重剥离 C0/C1 控制字符（杜绝 `U+001A` 显示成方框）；`is_non_sentence_label` 把 `GAP Sigmoid Conv Conv` 等短技术表头自动保留原文，不再因“未翻译”误杀拖垮整页。
-- **缓存与失效**：几何使用**线程安全有界内存缓存**（`OrderedDict` + `RLock`，最多 16 页，键为 `parse_sig + _page_text_sig + LAYOUT_ENGINE_REV`），键中的文本签名覆盖 `final_translation/translation_status/custom_translation/标签译文`，任何正文编辑、标签修改、状态变化或版式引擎版本升级都会立即换键重算；所有入口（`get_page_meta`、`render_translated_page_image`、`_render_sync`、`schedule_ocr_for_page`、`_sync_vector_labels_to_db`）通过传入/命中同一 `geom` 把原先单次请求 7–8 次的几何重复计算降为最多 1 次。`_render_sync` 在 `_RENDER_SEMAPHORE(2)` 内做双检磁盘缓存并在锁内读取 `psig` 保证文件名与字节内容严格一致。成品译文页 JPEG 按 `_page_text_sig` + `dpi` 缓存到 `cache/translated_pages/`；首次请求若 `ocr_needed` 或存在未译标签则后台调度 OCR/标签翻译，完成后广播 `page.layout_updated` SSE。
+- **缓存与失效**：几何使用**线程安全有界内存缓存**（`OrderedDict` + `RLock`，最多 16 页，键为 `parse_sig + _page_text_sig + LAYOUT_ENGINE_REV`），键中的文本签名覆盖 `final_translation/translation_status/custom_translation/标签译文`，任何正文编辑、标签修改、状态变化或版式引擎版本升级都会立即换键重算；所有入口（`get_page_meta`、`render_translated_page_image`、`_render_sync`、`schedule_ocr_for_page`、`_sync_vector_labels_to_db`）通过传入/命中同一 `geom` 把原先单次请求 7–8 次的几何重复计算降为最多 1 次。`_render_sync` 在 `_RENDER_SEMAPHORE(2)` 内做双检磁盘缓存并在锁内读取 `psig` 保证文件名与字节内容严格一致。成品译文页 JPEG 按 `_page_text_sig` + `dpi` 缓存到 `cache/translated_pages/`；首次请求若存在未译标签则后台调度标签翻译；仅当当前激活路线的 OCR 开关开启且组件就绪时（`effective_ocr_policy()` 计算 `ocr_needed`）才后台调度位图 OCR 识别，完成后广播 `page.layout_updated` SSE。
 - **版式对照双页 PDF**：`GET /api/documents/{id}/export/layout-pdf` → `build_dual_layout_pdf` 为每页新建宽 `w*2+28`、高 `h` 的横版页，左 `show_pdf_page` 嵌入原页，右嵌入经 `_apply_translations_to_page` 处理的译文页，使用户下载的 PDF 与阅读器效果一致。
 
-## 7. 前端阅读器：双页版式对照、整体缩放与悬停/点击分离
+## 7. 阅读器架构：浏览器双页对照与原生 PDFKit 矢量双页
+
+> 本节前半部分描述**浏览器 React 阅读器**（`frontend/src/pages/ReaderPage.tsx`）；原生客户端阅读器见本节末「原生阅读器与侧车生命周期」。
 
 ### 原始 PDF 渲染与逐句精确坐标
 
@@ -198,6 +206,14 @@ PRAGMA busy_timeout = 30000;
 - **悬停**：`onMouseMove` 经 `requestAnimationFrame` 节流更新 `hover`（含 `leftRects`、`rightRects`、`mainText` 译文），当 `highlight_active` 开启时双页画 `tone="hover"` 框并渲染 `hover-translation-tooltip` 浮窗，不打开编辑框。
 - **点击**：`handleClickPoint` 设置 `editState` 打开 `PageEditPopover`。SVG 高亮框统一使用**原生 `fillOpacity` / `strokeOpacity` 内联 style**（`hover` 0.14 石板灰、`selected` 0.10 蓝、`editing` 0.11 琥珀色实线描边），绝不依赖 Tailwind 斜杠透明度类（曾因非标准 `/18` 不生成 CSS 导致 SVG 默认纯黑填充盖住文字），也**不使用 `stroke-dasharray`**（非均匀 viewBox 缩放叠加 `<img>` 层时 Chrome/Skia 虚线描边光栅化会产生密集黑带伪影，已最小复现证实并规避）；正在编辑的目标自动从 `selected`/`hover` 高亮中去重，保证同一区域只叠一层。
 - `PageEditPopover` 复用 `useSentenceEditor` Hook（`draftRef/savedRef/revRef` 镜像、防抖自动保存、输入法 composition 保护、失败重试、本地草稿恢复、409 冲突处理），支持撤销/历史/恢复机翻/重译（保留人工选择弹窗）/拆分/合并下一句/还原逐句；图标签编辑走 `PATCH /api/documents/{id}/figure-labels/{label_id}`。`HistoryModal`、`SplitDialog` 复用 `ReaderDialogs`。高亮关联通过 `computeLinkedGroupIds` 对“组 ↔ 源句 ID”做 BFS，与数组顺序无关。
+
+### 原生阅读器与 Sidecar 进程生命周期（`native-macos/`）
+
+- **矢量双页 PDFKit 渲染**：原生左页直接打开后端 `/api/documents/{id}/file` 下载的原始 PDF 本地缓存并用 `PDFDocument` 绘制；右页使用 `/api/documents/{id}/translated-vector-pdf?mode=preview`（先行返回）与 `mode=full` 生成的**单页等尺寸矢量译文 PDF**，修改句子后通过单页接口 `fetchTranslatedVectorPagePDF` 做局部页面替换（`pageOverrides`），不整体替换 `PDFDocument`、不触发整窗重排跳滚动。两侧在单一 `NSScrollView` 内连续纵向滚动，采用当前可见页 ±3 页窗口化挂载。
+- **侧车查找与复用规则（为什么有时看到 `.venv` 进程）**：原生 `SidecarManager` 启动顺序为——
+  1. 根据指针文件或环境变量确定目标 `data_dir`，查看该目录 `instance-info.json`；若其中记录的 PID/端口存活、健康检查通过且 `/api/documents/{id}/translated-vector-pdf` 存在，**直接复用该运行中的后端侧车**（记 `ownsProcess=false`，原生 App 退出时**不杀死**这个外部侧车）。
+  2. 若旧侧车缺少原生矢量端点且属于本应用进程，则先优雅 SIGTERM 重启升级再接管；没有健康实例时拉起自己的子进程并负责退出停机。
+  3. 拉起新子进程时的代码与 Python 选择：优先使用 `.app` 内嵌的 `Contents/Resources/backend` 与 `Contents/Resources/runtime/python/bin/python3`（内嵌运行时不依赖用户机器上的 Python）；若是非内嵌构建（如 `build/Translex.app`），向上最多 7 层查找 `backend/app/asgi.py`，Python 依次回退到环境变量 `TRANSLEX_PYTHON` 或 `<仓库根>/.venv/bin/python`。**因此只要同一数据目录已有一个由终端/浏览器启动的 `.venv` 侧车在跑，原生 App 也会复用它而不是另起内嵌 Python**——需要强制全部用最新内嵌运行时，先停掉旧侧车再启动原生 App。
 
 ## 8. 备份、恢复与数据目录迁移
 

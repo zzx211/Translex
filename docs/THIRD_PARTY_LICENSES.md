@@ -43,7 +43,10 @@ OCR **默认在三条翻译路线上全部关闭**，各路线在「高级设置
 - **rapidocr-onnxruntime**：Apache-2.0（基于 PaddleOCR 模型的轻量文字检测封装；浏览器全量依赖在 Apple Silicon 下默认安装，原生轻量 App 不内置，仅在你主动开启并下载图内 OCR 运行库时按需安装）。
 - **onnxruntime**：MIT License（RapidOCR 检测模型的推理后端，纯本地 CPU 推理）。
 - 测试工具：**pytest**（MIT）、**pytest-asyncio**（Apache-2.0）、**pytest-cov**（MIT）、**Playwright**（Apache-2.0）。
-- **中文字体**：版式保持译文页渲染调用 macOS 系统自带黑体字体文件（`/System/Library/Fonts/STHeiti Medium.ttc`，缺失时回退 `Songti.ttc` 或内置字体）绘制正文与标题译文，并在本机导出 PDF 时子集嵌入（实测子集仅增加约 150KB），项目不打包、不随仓库分发任何 macOS 字体文件。
+- **中文字体（重要：含内嵌子集字体说明）**：
+  - 仓库内 `backend/app/assets/cjk_fast_base.ttf`（约 6.37 MB）是一个**预子集化快路径字体**，随本仓库源码及原生 App 安装包一并分发（打包进 `.app` 的 `backend/app/assets/`）。它由 `scripts/build_cjk_fast_font.py` 从 macOS 系统字体 `/System/Library/Fonts/STHeiti Medium.ttc` 预子集化生成（仅保留 GB2312 约 7,445 汉字与符号 + ASCII/拉丁/希腊/数学符号，共约 8,000 字形，字形轮廓与字宽不变，目的是避免 MuPDF 每次排版扫描 5 万余字形宽度）。
+  - 版式译文渲染时，字符集内的中英文用内嵌 `cjk_fast_base.ttf`（PDF 内资源名 `FFast`）并配合进程级字宽缓存绘制；超出字符集的罕见字符会在**用户本机**回退读取 macOS 系统黑体 `STHeiti Medium.ttc`（或 `Songti.ttc`）绘制。导出 PDF 时统一经 `subset_fonts()` 按需子集嵌入实际用到的字形（实测增量约 150 KB）。
+  - **字体许可提示**：`cjk_fast_base.ttf` 源自 Apple macOS 系统字体子集，字体文件本身的版权与许可归 Apple 所有。个人本地使用一般无碍；若将本软件或内嵌该字体的安装包用于**商业再分发**，请自行评估 Apple 系统字体许可或替换为开源字体（修改后运行字体生成脚本重新生成并替换该 `.ttf` 即可，导出时 MuPDF 会按新字体嵌入子集）。除此之外，项目不分发其他 macOS 完整字体文件。
 
 ## 4. 前端依赖（详见 `frontend/package.json`）
 
