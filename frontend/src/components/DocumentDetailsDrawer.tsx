@@ -229,7 +229,7 @@ export function DocumentDetailsDrawer({
                   value={notes}
                   onChange={(e) => onNotesChange(e.target.value)}
                   rows={3}
-                  placeholder="记录组会问题、引用想法、待核对术语…"
+                  placeholder="记录组会问题、引用想法、阅读心得…"
                   className="mt-1"
                 />
               </div>

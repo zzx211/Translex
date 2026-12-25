@@ -12,8 +12,11 @@ DEFAULT_THREADS = max(2, min(8, psutil.cpu_count(logical=False) or (os.cpu_count
 
 DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
     "model": {
-        "provider": "llama_cpp",
-        "model_key": "hy-mt3-1.8b-q8",
+        "provider": "ct2_nmt",
+        "nmt_beam_size": 2,
+        "nmt_threads": DEFAULT_THREADS,
+        "nmt_auto_download": True,
+        "model_key": "plamo-3-translate-0.8b-q4",
         "custom_model_path": "",
         "binary_path": "",
         "context_size": 4096,
@@ -40,7 +43,9 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
     "translation": {
         "style": "academic",
         "preserve_references": True,
-        "auto_extract_terms": True,
+        "ocr_enabled_nmt": False,
+        "ocr_enabled_llama": False,
+        "ocr_enabled_api": False,
         "target_language": "zh-CN",
         "source_language": "en",
     },
@@ -80,8 +85,11 @@ class SettingsService:
                     )
                     continue
                 stored = json_loads(row["value_json"], {}) or {}
+                stored_orig = copy.deepcopy(stored)
+                if group == "translation":
+                    stored.pop("auto_extract_terms", None)
                 merged = self._deep_merge(copy.deepcopy(values), stored)
-                if merged != stored:
+                if merged != stored_orig:
                     conn.execute(
                         "UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = ?",
                         (json_dumps(merged), now, group),
@@ -100,7 +108,10 @@ class SettingsService:
         row = self.db.query_one("SELECT value_json FROM app_settings WHERE key = ?", (group,))
         stored = json_loads(row["value_json"], {}) if row else {}
         defaults = copy.deepcopy(DEFAULT_SETTINGS.get(group, {}))
-        return self._deep_merge(defaults, stored or {})
+        merged = self._deep_merge(defaults, stored or {})
+        if group in ("model", "translation", "reading"):
+            merged = {k: merged[k] for k in defaults if k in merged}
+        return merged
 
     def get_public(self) -> dict[str, Any]:
         out = {group: self.get_group(group) for group in ("model", "translation", "reading")}
@@ -163,8 +174,10 @@ class SettingsService:
     @staticmethod
     def _validate_group(group: str, cfg: dict[str, Any]) -> None:
         if group == "model":
-            if cfg["provider"] not in ("llama_cpp", "ollama", "external_api"):
-                raise AppError(400, "模型提供方只能是内置 llama.cpp、本地 Ollama 或第三方 API。", "INVALID_PROVIDER")
+            if cfg["provider"] not in ("llama_cpp", "ollama", "external_api", "ct2_nmt"):
+                raise AppError(400, "模型提供方只能是本地机翻（CTranslate2）、内置 llama.cpp、本地 Ollama 或第三方 API。", "INVALID_PROVIDER")
+            if cfg.get("nmt_beam_size") not in (1, 2, 4) or isinstance(cfg.get("nmt_beam_size"), bool):
+                raise AppError(400, "nmt_beam_size 只能是 1（快速）、2（均衡）或 4（高质量）。", "INVALID_SETTING_VALUE")
             if not isinstance(cfg.get("external_model"), str):
                 raise AppError(400, "external_model 必须是字符串。", "INVALID_SETTING_VALUE")
             if cfg["external_base_url"]:
@@ -176,15 +189,18 @@ class SettingsService:
             int_ranges = {
                 "context_size": (1024, 8192),
                 "threads": (1, 16),
+                "nmt_threads": (1, 16),
                 "batch_sentences": (1, 12),
                 "batch_max_chars": (200, 1800),
                 "min_free_memory_mb": (300, 4096),
-                "max_concurrency": (1, 1),  # 6GB-first: single inference pipeline enforced
+                "max_concurrency": (1, 2),  # 1 serial by default; 2 allowed on >=12GB RAM devices
             }
             for key, (lo, hi) in int_ranges.items():
                 val = cfg[key]
                 if not isinstance(val, int) or isinstance(val, bool) or not (lo <= val <= hi):
                     raise AppError(400, f"参数 {key} 应在 {lo} 到 {hi} 之间（低内存设备固定单并发）。", "INVALID_SETTING_VALUE")
+            if int(cfg["max_concurrency"]) == 2 and (psutil.virtual_memory().total / (1024 ** 3)) < 12:
+                raise AppError(400, "双批并发（2）仅建议在 12GB 及以上内存的设备开启。", "INVALID_SETTING_VALUE")
             temp = cfg["temperature"]
             if not isinstance(temp, (int, float)) or isinstance(temp, bool) or not (0.0 <= float(temp) <= 1.5):
                 raise AppError(400, "temperature 应在 0 到 1.5 之间。", "INVALID_SETTING_VALUE")
@@ -197,13 +213,16 @@ class SettingsService:
             rep = cfg.get("repetition_penalty", 1.05)
             if not isinstance(rep, (int, float)) or isinstance(rep, bool) or not (1.0 <= float(rep) <= 1.5):
                 raise AppError(400, "repetition_penalty 应在 1.0 到 1.5 之间。", "INVALID_SETTING_VALUE")
-            for flag in ("auto_start", "auto_resume_on_recovery"):
+            for flag in ("auto_start", "auto_resume_on_recovery", "nmt_auto_download"):
                 if not isinstance(cfg[flag], bool):
                     raise AppError(400, f"{flag} 必须是布尔值。", "INVALID_SETTING_VALUE")
         elif group == "translation":
             if cfg["style"] not in ("academic", "natural"):
                 raise AppError(400, "翻译风格仅支持 academic 或 natural。", "INVALID_SETTING_VALUE")
-            for flag in ("preserve_references", "auto_extract_terms"):
+            for ocr_flag in ("ocr_enabled_nmt", "ocr_enabled_llama", "ocr_enabled_api"):
+                if not isinstance(cfg.get(ocr_flag, False), bool):
+                    raise AppError(400, f"{ocr_flag} 必须是布尔值。", "INVALID_SETTING_VALUE")
+            for flag in ("preserve_references",):
                 if not isinstance(cfg[flag], bool):
                     raise AppError(400, f"{flag} 必须是布尔值。", "INVALID_SETTING_VALUE")
         elif group == "reading":

@@ -2,7 +2,6 @@ import * as React from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
-  BookMarked,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -17,6 +16,8 @@ import {
   Plus,
   RefreshCw,
   Search,
+  SunMoon,
+  Check,
   X,
 } from "lucide-react";
 import { api, ApiError } from "../lib/api";
@@ -26,11 +27,10 @@ import { findHitBBox, type PdfBBox } from "../lib/pdfHit";
 import { documentStatusInfo, isDocumentInProgress, pauseReasonText } from "../lib/format";
 import { useApp } from "../context/AppContext";
 import { Button } from "../components/ui/button";
-import { Badge, Menu, ProgressBar } from "../components/ui/primitives";
+import { Badge, Menu, MenuItem, ProgressBar } from "../components/ui/primitives";
 import { useToast } from "../components/ui/toast";
 import { TocSidebar, SearchPanel, type PageSummary } from "../components/reader/Panels";
 import { ExportDialog, HistoryModal, SplitDialog } from "../components/reader/ReaderDialogs";
-import { GlossaryDrawer } from "../components/reader/GlossaryDrawer";
 import { ReaderPagePair, type OverlayRect } from "../components/reader/ReaderPagePair";
 import { PageEditPopover, type EditTarget } from "../components/reader/PageEditPopover";
 
@@ -61,7 +61,7 @@ export function ReaderPage() {
   const { documentId = "" } = useParams();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { settings, modelStatus, startModel, setOnboardingOpen, subscribeEvent, modelBusyAction, summary } = useApp();
+  const { settings, updateSettings, modelStatus, startModel, setOnboardingOpen, subscribeEvent, modelBusyAction, summary } = useApp();
   const { toast } = useToast();
 
   const [doc, setDoc] = React.useState<DocumentDetails | null>(null);
@@ -78,7 +78,6 @@ export function ReaderPage() {
   const [tocOpen, setTocOpen] = React.useState(false);
   const [searchOpen, setSearchOpen] = React.useState(false);
   const [searchQuery, setSearchQuery] = React.useState("");
-  const [glossaryOpen, setGlossaryOpen] = React.useState(false);
   const [exportOpen, setExportOpen] = React.useState(false);
   const [historyItem, setHistoryItem] = React.useState<AlignmentItem | null>(null);
   const [splitItem, setSplitItem] = React.useState<AlignmentItem | null>(null);
@@ -1249,10 +1248,6 @@ export function ReaderPage() {
             <ListTree className="h-4 w-4" />
             <span className="hidden xl:inline">目录</span>
           </Button>
-          <Button variant={glossaryOpen ? "secondary" : "ghost"} size="sm" onClick={() => setGlossaryOpen((o) => !o)} title="文档术语表">
-            <BookMarked className="h-4 w-4" />
-            <span className="hidden xl:inline">术语</span>
-          </Button>
           <Button variant="outline" size="sm" onClick={() => setExportOpen(true)}>
             <Download className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">导出</span>
@@ -1334,6 +1329,53 @@ export function ReaderPage() {
             <Maximize2 className="h-3 w-3 mr-1" /> 适应宽度
           </Button>
         </div>
+
+        <Menu
+          label="阅读显示设置"
+          align="right"
+          widthClass="w-56"
+          trigger={({ toggle }) => (
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 px-2.5 shrink-0"
+              aria-label="阅读显示设置"
+              title="界面主题与悬停联动设置"
+              onClick={toggle}
+            >
+              <SunMoon className="h-3.5 w-3.5 sm:mr-1" />
+              <span className="hidden sm:inline">显示</span>
+            </Button>
+          )}
+        >
+          {() => (
+            <div className="space-y-0.5">
+              <div className="px-2.5 py-1 text-[11px] font-medium text-muted">界面主题</div>
+              {[
+                { key: "light", label: "浅色" },
+                { key: "dark", label: "深色" },
+                { key: "system", label: "跟随系统" },
+              ].map((t) => (
+                <MenuItem
+                  key={t.key}
+                  icon={settings.reading.theme === t.key ? <Check /> : undefined}
+                  onClick={() => { void updateSettings({ reading: { theme: t.key } as any }).catch(() => {}); }}
+                >
+                  {t.label}
+                </MenuItem>
+              ))}
+              <div className="my-1 border-t border-border" />
+              <MenuItem
+                icon={settings.reading.highlight_active !== false ? <Check /> : undefined}
+                onClick={() => {
+                  void updateSettings({ reading: { highlight_active: settings.reading.highlight_active === false } } as any).catch(() => {});
+                }}
+              >
+                悬停联动高亮与译文浮窗
+              </MenuItem>
+            </div>
+          )}
+        </Menu>
       </div>
 
       {!modelBannerDismissed && hasUnfinished && (autoPaused || (modelOffline && doc?.status !== "completed")) && (
@@ -1596,7 +1638,6 @@ export function ReaderPage() {
         />
       )}
 
-      <GlossaryDrawer docId={documentId} open={glossaryOpen} onClose={() => setGlossaryOpen(false)} />
       <HistoryModal
         docId={documentId}
         item={historyItem}

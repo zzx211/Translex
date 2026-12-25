@@ -19,10 +19,6 @@ def get_reader_service(request: Request):
     return request.app.state.reader_service
 
 
-def get_glossary(request: Request):
-    return request.app.state.glossary
-
-
 def get_model_manager(request: Request):
     return request.app.state.model_manager
 

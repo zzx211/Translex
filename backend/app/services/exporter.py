@@ -39,7 +39,9 @@ def clean_export_text(value: Any) -> str:
         return ""
     s = str(value).replace("\r\n", "\n").replace("\r", "\n")
     s = s.replace("\x0c", "\n").replace("\x0b", " ")
-    return _EXPORT_DISALLOWED_RE.sub("", s)
+    s = _EXPORT_DISALLOWED_RE.sub("", s)
+    # Also filter XML 1.0 noncharacters (e.g. U+1FFFE/U+1FFFF in any Unicode plane)
+    return "".join(ch for ch in s if (ord(ch) & 0xFFFE) != 0xFFFE)
 
 
 @dataclass
@@ -515,10 +517,10 @@ class ExportService:
 
         main_title, sub_title_zh = self._header_titles(doc_row, units, mode)
         title_p = d.add_paragraph()
-        set_run_font(title_p.add_run(main_title), 18, (24, 40, 38), bold=True)
+        set_run_font(title_p.add_run(clean_export_text(main_title)), 18, (24, 40, 38), bold=True)
         if sub_title_zh:
             sub_p = d.add_paragraph()
-            set_run_font(sub_p.add_run(sub_title_zh), 14, (28, 78, 64), bold=True)
+            set_run_font(sub_p.add_run(clean_export_text(sub_title_zh)), 14, (28, 78, 64), bold=True)
         meta = []
         if doc_row.get("authors"):
             meta.append(f"作者：{doc_row['authors']}")
@@ -526,7 +528,7 @@ class ExportService:
             meta.append(f"DOI: {doc_row['doi']}")
         meta.append(f"导出模式：{'中英对照' if mode=='bilingual' else ('纯中文' if mode=='zh' else '英文原文')}")
         mp = d.add_paragraph()
-        set_run_font(mp.add_run("  |  ".join(meta)[:500]), 9, (100, 105, 103))
+        set_run_font(mp.add_run(clean_export_text("  |  ".join(meta))[:500]), 9, (100, 105, 103))
 
         last_page = None
         last_para = None

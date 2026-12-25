@@ -241,7 +241,7 @@ class DataManager:
                 table: int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
                 for table in (
                     "folders", "documents", "pages", "paragraphs", "sentences",
-                    "alignment_groups", "translation_tasks", "edit_history", "glossary_terms", "reading_sessions",
+                    "alignment_groups", "translation_tasks", "edit_history", "reading_sessions",
                     "figure_labels",
                 )
             }

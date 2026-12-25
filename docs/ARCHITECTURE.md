@@ -2,16 +2,19 @@
 
 ## 1. 总体架构
 
-前后端分离、单机单用户、本地优先：
+前后端分离、单机单用户、本地优先；同时提供**浏览器客户端**与**纯原生 macOS 客户端**，两者共用同一个 FastAPI 引擎与数据库：
 
-- **前端**：React 18 + TypeScript + Vite + Tailwind CSS + Radix UI（shadcn/ui 组织模式，组件源码位于 `src/components/ui`）。三个主页面使用 React Router：
-  - `/`：文献资料库（`LibraryPage` + 共享侧栏 `Shell`）
-  - `/reader/:documentId`：文档阅读与翻译（独立沉浸式全屏 `ReaderPage`）
-  - `/settings`：设置（严格四个标签：本地模型 / 翻译偏好 / 阅读体验 / 数据管理）
-- **后端**：Python + FastAPI + SQLite（WAL）+ PyMuPDF。生产模式由 FastAPI 直接托管 `frontend/dist` 静态资源与非 `/api` 路径的 SPA fallback，只有一个进程端口，不引入额外服务。
-- **实时通信**：SSE（Server-Sent Events，`GET /api/events`）。进程内 `EventBroker` 维护异步队列集合，满队列丢弃最旧事件并依靠前端重同步避免阻塞后端；15 秒心跳注释帧防止代理超时；前端在 SSE 断开时自动重连并启用低频兜底轮询，SSE 恢复后通过 `hello` 事件校准状态。
-- **本地模型推理**：统一抽象 `BaseModelProvider`（`health_check`、`chat`），默认实现 `OpenAICompatibleLocalProvider` 对接本地 `llama-server` 的 OpenAI 兼容接口，同时支持本地 Ollama。所有推理服务地址强制校验为本机回环地址（`127.0.0.1` / `localhost` / `::1`），从架构上杜绝误传云端。
-- **图内 OCR 与版式保持渲染**：独立的 `GLMOCRService`（按需拉起多模态 `llama-server` 识别插图内文字）与 `LayoutService`（在原 PDF 页内容流上做文字擦除替换、图内标签原位绘制、生成版式译文页 JPEG 与双页对照 PDF），翻译模型与 OCR 模型互不抢占 KV 槽位。
+- **两种客户端前端**：
+  - **浏览器端**：React 18 + TypeScript + Vite + Tailwind CSS + Radix UI。路由 `/` 文献资料库、`/reader/:documentId` 沉浸式双语阅读、`/settings` 独立左侧功能栏设置页。
+  - **原生端**（`native-macos/`）：SwiftUI + AppKit + PDFKit。左右两页由 PDFKit 直接绘制矢量 PDF（原 PDF + 后端按需生成的矢量译文 PDF），支持多文献标签并排切换、光标锚点缩放、悬停双向行框联动与 NSPopover 编辑。`SidecarManager` 内嵌独立 Python 3.12 运行时起 uvicorn 子进程，通过 `instance-info.json` 复用同库已运行侧车，退出时优雅 SIGTERM。
+- **统一设置规格**：原生与浏览器设置共用完全一致的栏目顺序、标题与字段——非 Intel 为 **6 个栏目**：`本地机翻(nmt)`、`本地大模型(llm)`、`第三方 API(external)`、`翻译偏好(translation)`、`数据与存储(data)`、`高级(advanced)`；Intel 精简版隐藏 `本地大模型`（共 5 栏，且所有可见页面文本不含本地 llama 与 OCR 入口，由 `supports_llama` 标识驱动）。
+- **后端**：Python + FastAPI + SQLite（WAL）+ PyMuPDF。浏览器模式下由 FastAPI 直接托管 `frontend/dist` 与 SPA fallback。
+- **实时通信**：SSE（`GET /api/events`）。进程内 `EventBroker` 异步队列广播；15 秒心跳注释帧防代理超时；断线自动重连与低频兜底轮询。原生端与浏览器端都根据 SSE 增量刷新进度与已译句子。
+- **三条翻译路线**（`model.provider`）：
+  - `ct2_nmt`（**默认**）：`CTranslate2NMTProvider`（`nmt_service.py`）在进程内用 CPU int8 推理 OPUS-MT，不启动 `llama-server`。
+  - `llama_cpp`：本地大模型（仅非 Intel），`OpenAICompatibleLocalProvider` 对接本机 `llama-server`（严格回环地址 + 随机端口 + 随机密钥）；`PLaMo` 模型走专用 `plamo_pfml3` 直连补全与 PFML3 提示协议。
+  - `external_api`：OpenAI 兼容第三方接口（局域网或远程）；启用第三方按规则停止本地 llama。
+- **图内 OCR 与版式保持渲染**：矢量图标签始终直接读取 PDF 文字层翻译（不走 OCR）；位图图标签识别（`GLMOCRService` + 按需 OCR 运行库）**默认在三条路线全部关闭**，仅当对应路线 `ocr_enabled_*` 开启且用户已下载运行库/模型时工作，进程闲置自动卸载。
 
 ## 2. SQLite 数据库设计
 
@@ -46,7 +49,6 @@ PRAGMA busy_timeout = 30000;
 - `sentence_page_refs(sentence_id FK CASCADE, page_number, segment_text, PK(sentence_id, page_number))`：记录一个句子在每个原始页上的精确片段，支撑跨页句追踪与第 N 页“承接上页”索引。
 - `alignment_groups(id PK, document_id FK CASCADE, page_number, paragraph_id, source_sentence_ids JSON, custom_translation, order_index, updated_at)` + `alignment_history`：表达默认 1:1、合并 N:1（一个组含多个源句 ID）与拆分 1:N（多个组共享同一源句 ID）。单句组 `custom_translation` 为空，始终跟随句子的 `final_translation`；组块自定义文本优先用于展示和导出，单句字段仍完整保留。`undo_group` / 历史恢复通过 `alignment_history` 与 `edit_history` 支持。
 - `parse_jobs`：解析队列持久化表（含每文档一个活跃解析的部分唯一索引）。
-- `glossary_terms`：`scope`（`global`/`document`）、`document_id`（CASCADE，可空）、`source_term`、`target_term`、`confirmed`（0 候选 / 1 用户确认）、`occurrences`；两个表达式部分唯一索引分别约束全局与文档内英文术语小写唯一。
 - `reading_sessions`：按 `(document_id, client_session_id)` 唯一记录每次阅读会话的开始时间、最后活跃时间、最后阅读页与累计秒数。
 - `figure_labels(label_id PK, document_id FK CASCADE, page_number, bbox_json, origin('vector'|'ocr'), source_text, translation, is_manually_edited, bg_color_json, updated_at)`：插图内标签（矢量文字行或 OCR 文字框）的原文、译文、人工编辑标记与光栅背景色采样。非破坏增量同步：只插入新出现的标签、只填补 NULL 译文、清理已消失的自动标签 ID，绝不把已有/人工译文重置回 NULL。
 - 图标签 OCR 完成标记保存在 `app_settings` 的 `ocr_done:{document_id}:{page_number}`（`value_json.sig` 为页数:句数签名，文献重解析后自动失效重做）。
@@ -65,35 +67,36 @@ PRAGMA busy_timeout = 30000;
 6. **原子持久化**：解析计算在后台线程完成后，通过一次数据库写事务同时写入页面、段落、句子、页引用、默认 1:1 `alignment_groups`、解析任务状态并创建翻译任务。解析中途应用退出不会留下半截页面数据，重启将 `parsing` 恢复为 `pending` 重新原子解析。
 7. **扫描页识别**：页面正文字符数 < 25 且含图片/大量矢量图形时标记该页 `failed`（明确错误说明）；若全篇平均字符 < 60 且 ≥80% 页面为图像页则标记整篇扫描版失败，不创建翻译任务、不生成任何假译文，原始 PDF 保留。
 
-## 4. 本地模型层（Hy-MT3 定制）
+## 4. 多路线模型层（OPUS-MT 机翻 · PLaMo / Hy-MT3 大模型 · 第三方 API）
 
-`model_manager.py` 负责模型全生命周期，`translator.py` 负责提示词与校验。
+`model_manager.py` 负责模型与运行时全生命周期，`nmt_service.py` 负责默认机翻，`translator.py` 负责统一提示词/保护/校验与失败重试。
 
-### 运行时与模型管理
+### 提供方选择与生命周期隔离
 
-- 固定验证版本 `llama.cpp b13623`（官方 arm64 `tar.gz` 包内置固定 SHA-256 `15f87d…` 与混元 `hunyuan-dense` 支持）。解包后执行 `llama-server --version` 冒烟测试，去除 quarantine 属性。
-- 模型目录（`MODEL_CATALOG`）含官方 URL、精确字节大小与官方 LFS SHA-256：
-  - 默认 `hy-mt3-1.8b-q8`：`Hy-MT3-1.8B-Q8_0.gguf`，SHA-256 `03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8`。
-  - 备选 `hy-mt3-1.8b-q4`：`Hy-MT3-1.8B-Q4_K_M.gguf`，SHA-256 `bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942`。
-- 下载使用 `httpx` 流式 `Range` 断点续传（服务器不支持 Range 时自动从头重下），32KB 块实时写盘，支持取消保留 `.part`，落盘 `fsync` 后独立重算 SHA-256，原子 `os.replace` 为正式文件。下载前检查磁盘可用空间。
-- 启动参数（关键已实测验证组合）：
-  - `--host 127.0.0.1 --port <随机空闲端口> --api-key <每次启动随机 32 字节 urlsafe 密钥>`
-  - `-c 4096 -np 1 -b 512 -ub 256 -t <默认物理核数上限 8>`
-  - `-ctk q8_0 -ctv q8_0 -fa on`（注意：**llama.cpp 强制要求量化 V 缓存配合 Flash Attention 开启**，实测启动失败约束后已固定此组合）
-  - `-ngl 99`（Apple Silicon Metal GPU 卸载）、`--jinja`、`--no-webui`。
-  - **模型与运行时多路径发现（免重复安装）**：`resolve_existing_model_file()` 依次查当前 `models_dir` 与项目内置 `.data/models`（校验精确字节大小，复用前再验 SHA-256，匹配则原地复用、不复制不下载）；`find_binary()` 依次查自定义路径、当前 `paths.runtime`、项目 `.data/runtime`、Homebrew 路径与 `PATH`。开发模式 `dev.mjs` 与生产 `start.sh` 默认共用同一用户数据目录，避免双库分叉导致的“明明有模型却提示重装”。
-- **启动锁分层防死锁与全阶段可取消**：公开 `start_server()` 获取 `asyncio.Lock` `_op_lock` 后调用内部无锁方法 `_start_server_locked(cancel_event)`；安装管线 `_install_pipeline` 持锁期间只调用 `_start_server_locked`（修复了原先持锁再调公开 `start_server()` 造成的不可重入死锁、卡在 99% 的问题），释放 `_op_lock` 后才进入 `self_test` 阶段。加载轮询循环检查 `cancel_event`（取消时清理已拉起子进程），`cancel_install()` 在所有阶段可用（1.5 秒宽限后强制取消任务），自检阶段不持锁因此停止/状态接口永不阻塞。
-- **加载进程健康复用与模型一致性**：复用已在运行的托管进程前同时核对 `_loaded_model_path == active_model_path().resolve()`，模型路径已变化时先停旧进程再启动新模型。
-- 同一时间只启动一个模型子进程；切换模型先 `_stop_server_locked()` 卸载旧进程。后端退出（SIGTERM/SIGINT）时终止进程组并 `wait`；uvicorn 启动参数带 `--timeout-graceful-shutdown 5`，防止浏览器 SSE 长连接导致优雅退出无限等待；`stop.sh` 只终止命令行匹配本项目根目录的 uvicorn 及本应用数据目录/运行时的 `llama-server`，不误伤其他项目进程。
+- **默认路线 `provider = "ct2_nmt"`**：OPUS-MT en→zh CTranslate2 int8（仓库 `Zoowr/opus-mt-en-zh-ct2-int8`，固定 revision 与逐文件 SHA-256，总大小约 80 MB），存放于 `<数据目录>/models/ct2/opus-mt-en-zh-ct2-int8/`。推理在 FastAPI 进程内完成（CPU），不启动常驻子进程；自检通过 `run_self_test` 真实翻译示例句。
+- **本地大模型目录 `MODEL_CATALOG`**（仅非 Intel 可用）：
+  - `plamo-3-translate-0.8b-q4`（**llama 默认本地型号**，`Q4_K_M` 573,126,848 B，官方 SHA-256 `70891ec7…9ec6`，`profile = "plamo_pfml3"`，默认 4 槽并发，最低约 3 GB 内存）。
+  - `hy-mt3-1.8b-q8`（高精度 `Q8_0` 约 1.91 GB，`profile = "hy_mt3"`）与 `hy-mt3-1.8b-q4`（低内存 `Q4_K_M` 约 1.35 GB）。
+- **下载源国内优先与 SHA-256 强校验**（`download_sources.py`）：
+  - GGUF 模型（PLaMo、Hy-MT3、GLM-OCR）：ModelScope（有对应仓库时）→ `hf-mirror.com` → Hugging Face 官方。
+  - OPUS-MT CT2：`hf-mirror.com` → Hugging Face 官方。
+  - `llama.cpp` 发行包（固定 `b13623`）：`gh-proxy.com` → `ghproxy.net` → GitHub 官方。
+  - 应用运行时与打包脚本安装 Python 包：阿里云 PyPI → 清华 PyPI → PyPI 官方。
+  - 镜像只做传输加速，下载后一律按代码内嵌官方 SHA-256 逐字节校验；失败自动换下一个镜像并重下/续传。
+- **第三方 API**：`provider = "external_api"` 时使用用户配置的 `external_base_url` / `external_model` / `external_api_key`。`external_api_key` 只落本机 SQLite，GET 设置只返回 `external_api_key_set` 布尔标记；清除传 `external_api_key_clear: true`。探测接口 `/api/model/external-probe` 支持未保存表单参数测试，不改动 `provider`。
+- **Intel 精简版隔离**：`supports_local_llama()` 在 macOS `x86_64` 返回 `False`；`/api/settings` 的 `app.supports_llama` 与 `/api/model/status` 的 `supports_llama` 同步返回 `False`。Intel 下模型安装接口拒绝 llama 安装（`LLAMA_NOT_SUPPORTED`），OCR 接口提示不支持，前端与原生设置隐藏全部本地 llama/OCR 控件与字样。
+- **进程释放与 `auto_stop_llama` 语义**：
+  - `PUT /api/settings?auto_stop_llama=<bool>`：切到 `ct2_nmt` 时仅当 `auto_stop_llama=true` 才停旧 llama；切到 `external_api` 时本地 llama 必定释放。
+  - 前端与原生在切换前用同一纯函数规则 `switchReleasePlan` / `resolveSwitchPrompt` 计算闲置进程：原路线 OCR 开而新路线 OCR 关 → 列为可释放 OCR 模型；离开 `llama_cpp` 且目标非 `llama_cpp` → 本地 llama 翻译服务（若目标是 `external_api` 则 llama 为必定释放项，弹窗只询问可选保留的 OCR）。
+  - 用户选择「释放并切换」时前端显式调用 `/api/model/stop` 和/或 `/api/model/ocr/stop` 后再以 `auto_stop_llama=false` 发 PUT；选择「保留运行并切换」则不发任何 stop 请求、只传 `auto_stop_llama=false`。
+  - 下载 OPUS-MT 机翻模型接口 `POST /api/nmt/install?auto_stop_llama=...` 与其流水线同样遵守 `auto_stop_llama`：用户选了保留运行时，下载和机翻自检都不会杀掉保留的 llama 进程。
 
-### Hy-MT3 提示词与采样策略
+### 三种本地/接口推理格式
 
-根据官方模型卡实测调整：
-
-- **不使用 system prompt**，仅发送 `user` 消息（Hy-MT3 官方明确无默认 system prompt）。
-- **固定规则前缀放在最前**（约 400 tokens 的严格 JSON 结构锁定、ID 原样、占位符原样、数值化学式保留、图/表编号不变、背景禁译规则），把可变的背景/术语表/输入 JSON 放在最后，使 `llama-server` 槽位 LCP 前缀缓存能跨批次命中固定指令部分。
-- 采用官方结构化数据（JSON）与术语指令格式：`glossary` 键值对只放用户确认的术语（最高优先级），候选术语单独标记 `glossary_reference` 供参考；背景放在 `background` 字段并明确严禁翻译。
-- 采样参数用官方推荐：`temperature=0.7`、`top_p=0.6`、`top_k=20`、`repetition_penalty=1.05`，同时开启 `response_format={"type":"json_object"}` 约束 JSON 语法（若服务不支持自动降级重试）。
+- **OPUS-MT 机翻（`nmt_service.py`）**：先用 `segment_text_for_nmt` 按受保护类型（`code`、`url`、`doi`、`email`、`latex_display`、`latex_inline`、`cite_numeric`、`path`）切分源句，把受保护字面量作为硬分隔段保留原文，仅对文本片段调用 CT2 翻译（贪心 `beam_size=1`、均衡 `2`、高质量 `4`），再按序精确拼回；句首特殊控制 token 与连字符碎片做规范化拼接。
+- **PLaMo 3（`plamo_pfml3`）**：调用 `llama-server` 原生 `/v1/completions`（`complete_text`），按官方 PFML3 指令模板包装（英中方向指定），`temperature=0`，`max_tokens` 按源句长度动态上限；输入清理源文连字符换行残留，输出做字面量（URL/DOI/引用/数值）保留校验，失败时最多以 `temperature=0.2` 重试 1 次，不做分段硬拼以免破坏句法。
+- **Hy-MT3（`hy_mt3`）与通用 LLM 路线**：按官方模型卡只发 `user` 消息（无 system prompt），固定规则前缀在最前以命中 llama.cpp LCP 前缀缓存；Hy-MT3 采用官方 JSON 结构（背景放 `background` 字段且禁译，`temperature=0.7, top_p=0.6, top_k=20, repetition_penalty=1.05` + `response_format` JSON 约束，不支持时自动降级），按 `sentence_id` 输出。
+- **本地大模型 llama-server 启动参数**：固定 `--host 127.0.0.1 --port <随机> --api-key <随机>`、`--no-webui`、`--jinja`、Metal `-ngl 99`；上下文与并发槽位按模型 profile 分配（如 PLaMo `-c 8192 -np 4`；Hy-MT3 默认 1 槽或按并发设置 2 槽，`-ctk q8_0 -ctv q8_0 -fa on`）。加载进程健康复用核对 `_loaded_model_path == active_model_path()`，切换模型先停旧进程再启动新模型。
 
 ### 占位符保护与译后校验（基于真实失败迭代）
 
@@ -143,15 +146,18 @@ PRAGMA busy_timeout = 30000;
 - `start.sh` 与 `scripts/instance_query.py` 启动前查询同库 `instance-info.json` 并访问 `/api/health` 验证存活与身份，健康则直接复用打开浏览器退出；`scripts/dev.mjs` 同样复用已有健康后端（只起 Vite，设 `AT_BACKEND_PORT` 代理过去，关闭时不杀非自己拉起的后端）。
 - **数据目录迁移锁重绑**：`instance_guard` 注册进 `data_manager.extra_rebinders`，`rebind_paths` 采用事务式切换——先在新目录 `acquire` 拿到新锁，再释放旧目录锁 fd 并清理旧 `instance-info.json`；任一步失败恢复原目录路径与旧锁 fd（不依赖 `Path.root`，显式区分 `Path` 与 `AppPaths`）。
 
-### 6.2 GLM-OCR 本地识别服务（`ocr_service.py`）
+### 6.2 可选 GLM-OCR 本地识别服务（`ocr_service.py`，默认关闭、按路线独立）
 
-- 职责分工：**GLM-OCR 只负责识别文字内容，不负责检测文字框位置**（实测直接输入整图做自由 OCR 会漏框/串行）。因此插图内标签分两条互补通路：
-  - **矢量标签**（PDF 自带文字层的图内文字）：直接读取原 PDF 行坐标与原文，不需要 OCR 识别原文（OCR 易把小字号斜体识错，原生文字层 100% 准），只需 LLM 翻译后原位回填。
-  - **光栅位图标签**（烘焙在图片像素里的英文）：用 **RapidOCR `text_det`** 检测候选文字四边形（纯 CPU onnxruntime 推理），跳过与任何原 PDF 矢量行重叠 >5% 的框避免双画；裁剪放大后交 **GLM-OCR** 逐框识别。
-- GLM-OCR 权重：官方 `ggml-org/GLM-OCR-GGUF` 的 `GLM-OCR-Q8_0.gguf`（950,433,408 B）与 `mmproj-GLM-OCR-Q8_0.gguf`（484,403,648 B），硬编码官方 SHA-256 校验，`resolve_files()` 原地复用 `{models_dir}/ocr` 或 `.data/models/ocr`。
-- 实测确定的 llama.cpp `b13623` 启动参数（不可随意加 KV 量化或 Flash Attention，否则多模态输出乱码/横线）：`-m <gguf> --mmproj <mmproj> --host 127.0.0.1 --port <随机端口> -c 8192 -np 1 -b 512 -ub 256 --flash-attn off -fit off --api-key <随机密钥> --no-webui -ngl 99`。
-- 识别请求：固定提示词 `"Text Recognition:"`、`temperature=0.0`，输出 `---` 或空视为无文字过滤；串行 `_op_lock` 保护请求与进程状态，避免与加载互斥锁嵌套死锁。
-- **按需加载与闲置卸载**：首次需要识别时拉起独立 `llama-server`（与 Hy-MT3 翻译进程完全分离），`_idle_watch_loop` 每 30s 检查一次，超过 `idle_unload_seconds=180` 秒未使用自动停止 OCR 子进程释放约 1.5GB 内存；后端 lifespan 退出时显式 `ocr_service.shutdown()`。
+- **开关与生效条件**：三条路线各有独立开关 `ocr_enabled_nmt` / `ocr_enabled_llama` / `ocr_enabled_api`（默认全部 `False`）。`layout_service.effective_ocr_policy()` 只读取**当前激活路线**的那一个开关：仅当前路线开关开启、运行库已安装且 GLM-OCR 权重已下载时才对位图文字启用 OCR；其他路线开关状态完全不互相影响。Intel（`supports_local_llama() == False`）下 `supported=False` 且界面无入口。
+- **职责分工与矢量优先**：
+  - **矢量标签**（PDF 自带文字层的图内文字）：三条路线都直接读取原 PDF 文字行坐标与原文，**永远直接翻译、不走 OCR**（原生文字层 100% 准，不受 OCR 开关影响）。
+  - **光栅位图标签**（烘焙在像素里的文字）：仅在当前路线 OCR 开启时处理——OCR 运行库（onnxruntime 等依赖按需下载到数据目录，App 安装包不内置）做文字位置检测，GLM-OCR 逐框识别英文后交当前翻译路线翻译并原位回填。
+- **按需下载接口（全部位于各路线「高级设置」面板）**：
+  - `GET /api/ocr/runtime/status`：返回运行库 `installed/installing/progress` 及 `glm`（`installed/running/state/download`）。
+  - `POST /api/ocr/runtime/install` 与 `/api/ocr/runtime/cancel`：安装/取消 OCR 运行库（约 205 MB，存于数据目录）。
+  - `POST /api/model/ocr/install`、`/api/model/ocr/cancel-download`、`/api/model/ocr/stop`、`/api/model/ocr/test`：下载/取消/停止/自检 GLM-OCR 权重（`GLM-OCR-Q8_0.gguf` 950,433,408 B + `mmproj-GLM-OCR-Q8_0.gguf` 484,403,648 B，固定 SHA-256 校验，存于 `{data_dir}/models/ocr/`，下载源 ModelScope → hf-mirror → HF）。
+  - 未开启且未手动点击下载时，**绝不自动下载** OCR 运行库或模型。
+- **进程隔离与闲置卸载**：GLM-OCR 在独立 `llama-server` 子进程运行（固定 `-c 8192 -np 1 -b 512 -ub 256 --flash-attn off -fit off -ngl 99` 与随机 `--api-key`，实测该多模态模型须关闭 Flash Attention 与 KV 量化）。识别提示词 `"Text Recognition:"`、`temperature=0.0`；`_idle_watch_loop` 每 30s 检查，闲置超过 `idle_unload_seconds=180` 秒自动卸载子进程释放约 1.5 GB 内存；释放弹窗停止 OCR 只调 `/api/model/ocr/stop`（绝不影响翻译 llama 进程）；后端 lifespan 退出显式 `ocr_service.shutdown()`。
 
 ### 6.3 版式保持译文页引擎（`layout_service.py`）
 
@@ -171,7 +177,7 @@ PRAGMA busy_timeout = 30000;
 
 ### 原始 PDF 渲染与逐句精确坐标
 
-- `GET /api/documents/{id}/pages/{n}/image?dpi=` 用 PyMuPDF 渲染原页 JPEG（质量 85，`BoundedSemaphore(2)` 限并发），`dpi` 允许范围 **72–320**（覆盖放大到 200%+ 所需的 230/300 DPI，修复了原先上限 200 导致放大请求 422 的缺陷），磁盘缓存于 `{data_dir}/cache/pages/`，带 ETag 与 304 支持；数据管理的“清理导出缓存”同时清理该目录。
+- `GET /api/documents/{id}/pages/{n}/image?dpi=` 用 PyMuPDF 渲染原页 JPEG（质量 85，`BoundedSemaphore(2)` 限并发），`dpi` 允许范围 **72–320**（覆盖放大到 200%+ 所需的 230/300 DPI，修复了原先上限 200 导致放大请求 422 的缺陷），磁盘缓存于 `{data_dir}/cache/pages/`，带 ETag 与 304 支持；数据与存储的“清理预览与导出缓存”同时清理该目录。
 - `GET /api/documents/{id}/pages/{n}` 返回 `sentence_bboxes`（按原词坐标对齐 + 阅读顺序 `rank` 单调约束 + 字符区间互斥 `claimed` 消歧，同页重复短语如 4 个 `MoCo Pre-trained` 各自落在唯一位置）、`translated_boxes`（精确组子行框）、`figure_labels` 与 `layout_flags`。
 
 ### 连续滚动与缩放视图（`ReaderPage` + `ReaderPagePair`）

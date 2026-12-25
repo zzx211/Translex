@@ -42,6 +42,17 @@ _DET_INIT_LOCK = threading.Lock()
 
 SERIF_FONT_FILE = "/System/Library/Fonts/Supplemental/Songti.ttc"
 SANS_FONT_FILE = "/System/Library/Fonts/STHeiti Medium.ttc"
+# Pre-subsetted compact TTF derived from SANS_FONT_FILE (full GB2312 hanzi/symbols + Latin/Greek/punct/math).
+# Identical glyph outlines & advance widths to SANS_FONT_FILE, but embedding avoids scanning 51k+ TTC glyphs.
+_FAST_CJK_FONT_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "cjk_fast_base.ttf")
+_FAST_CJK_FONT_NAME = "FFast"
+_FAST_CJK_LOCK = threading.Lock()
+_FAST_CJK_CODEPOINTS: frozenset[int] | None = None
+# Shared per-process glyph width tables keyed by real font file path. PyMuPDF's default get_char_widths
+# rebuilds 0..maxcode whenever a line has a higher codepoint (e.g. fullwidth punctuation 0xFF0C = 65,292),
+# repeating 130k-600k C calls per page. Caching one complete BMP table per font file eliminates this.
+_CJK_WIDTHS_CACHE: dict[str, list] = {}
+_CJK_WIDTHS_LOCK = threading.Lock()
 
 EMAIL_URL_RE = re.compile(r"(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|https?://\S+|www\.\S+)")
 CAPTION_START_RE = re.compile(r"^\s*(?:Figure|Fig\.|Table)\s*\d+", re.IGNORECASE)
@@ -84,6 +95,169 @@ def _load_measure_font(style: str) -> pymupdf.Font:
 LAYOUT_ENGINE_REV = "layout-v16-contiguous-slots-visual-merge"
 _MEASURE_FONTS: dict[str, pymupdf.Font] = {}
 
+def _merge_rect_boxes_fast(padded: list) -> list:
+    """Connected-overlap bounding-box closure equivalent to greedy repeated union, computed fast.
+
+    Uses spatial y-buckets + union-find in passes until no pair of group bounding boxes overlaps by
+    more than 0.05pt in both axes. Equivalent to the previous O(N^2) restart cascade.
+    """
+    groups: list = [pymupdf.Rect(r) for r in padded]
+    if len(groups) <= 1:
+        return groups
+    BUCKET = 16.0
+
+    while True:
+        n = len(groups)
+        if n <= 1:
+            return groups
+        parent = list(range(n))
+
+        def find(x: int) -> int:
+            root = x
+            while parent[root] != root:
+                root = parent[root]
+            while parent[x] != root:
+                nxt = parent[x]
+                parent[x] = root
+                x = nxt
+            return root
+
+        xs0 = [float(r.x0) for r in groups]
+        ys0 = [float(r.y0) for r in groups]
+        xs1 = [float(r.x1) for r in groups]
+        ys1 = [float(r.y1) for r in groups]
+
+        buckets: dict[int, list[int]] = {}
+        for i in range(n):
+            b0 = int(ys0[i] // BUCKET)
+            b1 = int(ys1[i] // BUCKET)
+            for bk in range(b0, b1 + 1):
+                buckets.setdefault(bk, []).append(i)
+
+        merged_any = False
+        for indices in buckets.values():
+            m = len(indices)
+            if m < 2:
+                continue
+            for a_pos in range(m):
+                i = indices[a_pos]
+                xi0, xi1 = xs0[i], xs1[i]
+                yi0, yi1 = ys0[i], ys1[i]
+                for b_pos in range(a_pos + 1, m):
+                    j = indices[b_pos]
+                    lo_x = xi0 if xi0 > xs0[j] else xs0[j]
+                    hi_x = xi1 if xi1 < xs1[j] else xs1[j]
+                    if hi_x - lo_x <= 0.05:
+                        continue
+                    lo_y = yi0 if yi0 > ys0[j] else ys0[j]
+                    hi_y = yi1 if yi1 < ys1[j] else ys1[j]
+                    if hi_y - lo_y <= 0.05:
+                        continue
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[rj] = ri
+                        merged_any = True
+
+        if not merged_any:
+            return groups
+
+        grouped: dict[int, list[int]] = {}
+        for i in range(n):
+            grouped.setdefault(find(i), []).append(i)
+        next_groups: list = []
+        for members in grouped.values():
+            if len(members) == 1:
+                next_groups.append(groups[members[0]])
+            else:
+                x0 = min(xs0[i] for i in members)
+                y0 = min(ys0[i] for i in members)
+                x1 = max(xs1[i] for i in members)
+                y1 = max(ys1[i] for i in members)
+                next_groups.append(pymupdf.Rect(x0, y0, x1, y1))
+        groups = next_groups
+
+
+def _merge_rect_boxes_fast(padded: list) -> list:
+    """Connected-overlap bounding-box closure equivalent to greedy repeated union, computed fast.
+
+    Uses spatial y-buckets + union-find in passes until no pair of group bounding boxes overlaps by
+    more than 0.05pt in both axes. Converges in a few passes and is mathematically equivalent to the
+    previous O(N^2) restart cascade (including gap-bridging unions after bounding-box growth).
+    """
+    groups: list = [pymupdf.Rect(r) for r in padded]
+    if len(groups) <= 1:
+        return groups
+    BUCKET = 16.0
+
+    while True:
+        n = len(groups)
+        if n <= 1:
+            return groups
+        parent = list(range(n))
+
+        def find(x: int) -> int:
+            root = x
+            while parent[root] != root:
+                root = parent[root]
+            while parent[x] != root:
+                nxt = parent[x]
+                parent[x] = root
+                x = nxt
+            return root
+
+        xs0 = [float(r.x0) for r in groups]
+        ys0 = [float(r.y0) for r in groups]
+        xs1 = [float(r.x1) for r in groups]
+        ys1 = [float(r.y1) for r in groups]
+
+        buckets: dict[int, list[int]] = {}
+        for i in range(n):
+            b0 = int(ys0[i] // BUCKET)
+            b1 = int(ys1[i] // BUCKET)
+            for bk in range(b0, b1 + 1):
+                buckets.setdefault(bk, []).append(i)
+
+        merged_any = False
+        for indices in buckets.values():
+            m = len(indices)
+            if m < 2:
+                continue
+            for a_pos in range(m):
+                i = indices[a_pos]
+                xi0, xi1 = xs0[i], xs1[i]
+                yi0, yi1 = ys0[i], ys1[i]
+                for b_pos in range(a_pos + 1, m):
+                    j = indices[b_pos]
+                    lo_x = xi0 if xi0 > xs0[j] else xs0[j]
+                    hi_x = xi1 if xi1 < xs1[j] else xs1[j]
+                    if hi_x - lo_x <= 0.05:
+                        continue
+                    lo_y = yi0 if yi0 > ys0[j] else ys0[j]
+                    hi_y = yi1 if yi1 < ys1[j] else ys1[j]
+                    if hi_y - lo_y <= 0.05:
+                        continue
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[rj] = ri
+                        merged_any = True
+
+        if not merged_any:
+            return groups
+
+        grouped: dict[int, list[int]] = {}
+        for i in range(n):
+            grouped.setdefault(find(i), []).append(i)
+        next_groups: list = []
+        for members in grouped.values():
+            if len(members) == 1:
+                next_groups.append(groups[members[0]])
+            else:
+                x0 = min(xs0[i] for i in members)
+                y0 = min(ys0[i] for i in members)
+                x1 = max(xs1[i] for i in members)
+                y1 = max(ys1[i] for i in members)
+                next_groups.append(pymupdf.Rect(x0, y0, x1, y1))
+        groups = next_groups
 
 def _measure_font(style: str) -> pymupdf.Font:
     key = style if style in ("head", "label") else "body"
@@ -105,6 +279,77 @@ def _font_spec(style: str) -> tuple[str, str | None]:
     if bf:
         return "FBody", bf
     return "china-ss", None
+
+
+def _fast_cjk_codepoints() -> frozenset[int]:
+    global _FAST_CJK_CODEPOINTS
+    if _FAST_CJK_CODEPOINTS is not None:
+        return _FAST_CJK_CODEPOINTS
+    with _FAST_CJK_LOCK:
+        if _FAST_CJK_CODEPOINTS is None:
+            font = pymupdf.Font(fontfile=_FAST_CJK_FONT_FILE)
+            cps = {cp for cp in range(32, 0x10000) if font.has_glyph(cp)}
+            # Space is present via glyph 0 check fallback (has_glyph(' ') returns its glyph id or 0)
+            _FAST_CJK_CODEPOINTS = frozenset(cps)
+    return _FAST_CJK_CODEPOINTS
+
+
+def _ensure_cjk_widths_cached(page, fname: str, ffile: str | None) -> None:
+    """Attach the process-cached full BMP glyph table to this document's FontInfo entry.
+
+    getTJstr only reads glyphs[ord(ch)][0] for CID fonts; PyMuPDF's insert_text also checks
+    len(glyphs) >= maxcode+1 before skipping _get_char_widths. Sharing a precomputed 65,536-entry
+    list across documents (read-only) produces byte-identical TJ strings with zero repeated scans.
+    """
+    if not ffile or fname not in ("FFast", "FHead", "FBody", "FSerif"):
+        return
+    doc = page.parent
+    if doc is None:
+        return
+    try:
+        xref = page.insert_font(fontname=fname, fontfile=ffile)
+    except Exception:
+        return
+    if not xref:
+        return
+    fontinfo = next((f for f in doc.FontInfos if f[0] == xref), None)
+    if fontinfo is None:
+        return
+    glyphs = fontinfo[1].get("glyphs")
+    if glyphs is not None and len(glyphs) >= 65536:
+        return
+    key = os.path.realpath(ffile)
+    with _CJK_WIDTHS_LOCK:
+        shared = _CJK_WIDTHS_CACHE.get(key)
+        if shared is None or len(shared) < 65536:
+            doc.get_char_widths(xref, 65536)
+            shared = fontinfo[1].get("glyphs")
+            if shared is not None and len(shared) >= 65536:
+                _CJK_WIDTHS_CACHE[key] = shared
+        else:
+            fontinfo[1]["glyphs"] = shared
+
+
+def _draw_font_for_text(text: str, fname: str, ffile: str | None) -> tuple[str, str | None]:
+    """Pick fast pre-subset CJK font when safe; fall back to full font per text unit otherwise.
+
+    Uses a distinct font resource name (_FAST_CJK_FONT_NAME) so a rare-character unit falling back to the
+    full TTC on the same page never reuses the subset font resource (which would render missing glyphs).
+    """
+    if not ffile or not text:
+        return fname, ffile
+    if not os.path.isfile(_FAST_CJK_FONT_FILE) or not os.path.isfile(SANS_FONT_FILE):
+        return fname, ffile
+    if os.path.realpath(ffile) != os.path.realpath(SANS_FONT_FILE):
+        return fname, ffile
+    allowed = _fast_cjk_codepoints()
+    for ch in text:
+        cp = ord(ch)
+        if cp in (9, 10, 13):
+            continue
+        if cp not in allowed:
+            return fname, ffile
+    return _FAST_CJK_FONT_NAME, _FAST_CJK_FONT_FILE
 
 
 def _int_to_rgb(c: int | None) -> tuple[float, float, float]:
@@ -435,6 +680,16 @@ class LayoutService:
         self.doc_service = doc_service
         self.ocr_service = ocr_service
         self.broker = broker
+        from .ocr_runtime import OCRRuntimeService
+        from .settings_service import SettingsService
+
+        self.ocr_runtime = OCRRuntimeService(paths)
+        self.settings_service = SettingsService(db)
+        self.ocr_runtime.activate()  # Activate previously user-downloaded OCR runtime from data dir, if present
+        self._ocr_loop: asyncio.AbstractEventLoop | None = None
+        self._ocr_gate = threading.Lock()
+        self._ocr_pending: set[str] = set()
+        self._ocr_sem: asyncio.Semaphore | None = None
         from collections import OrderedDict
 
         self._geom_cache: OrderedDict = OrderedDict()
@@ -442,12 +697,20 @@ class LayoutService:
         self._geom_order: list[str] = []
         self._prep_tasks: dict[str, asyncio.Task] = {}
         self._shutting_down = False
+        self._vpdf_locks: dict[str, threading.Lock] = {}
+        self._vpdf_locks_guard = threading.Lock()
+        self._vpdf_bg_tasks: dict[str, asyncio.Task] = {}
 
     def rebind_paths(self, new_paths) -> None:
         self.paths = new_paths
+        if hasattr(self, "ocr_runtime"):
+            self.ocr_runtime.rebind_paths(new_paths)
+            self.ocr_runtime.activate()
         with self._geom_lock:
             self._geom_cache.clear()
         self._geom_order.clear()
+        with self._vpdf_locks_guard:
+            self._vpdf_locks.clear()
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if self.broker is not None:
@@ -502,7 +765,7 @@ class LayoutService:
                 return dict(hit)
             geom = self._compute_raw_geometry(doc_id, page_number)
             self._geom_cache[key] = geom
-            while len(self._geom_cache) > 16:
+            while len(self._geom_cache) > 256:
                 self._geom_cache.popitem(last=False)
             return dict(geom)
 
@@ -1499,7 +1762,10 @@ class LayoutService:
     # ---------- Figure label persistence & OCR preparation ----------
 
     def is_ocr_preparing(self, doc_id: str, page_number: int) -> bool:
-        for key in (f"{doc_id}:{page_number}", f"label-tr:{doc_id}:{page_number}"):
+        key0 = f"{doc_id}:{page_number}"
+        if key0 in self._ocr_pending:
+            return True
+        for key in (key0, f"label-tr:{doc_id}:{page_number}"):
             t = self._prep_tasks.get(key)
             if t is not None and not t.done():
                 return True
@@ -1565,19 +1831,20 @@ class LayoutService:
                     if (ex["translation"] is None or ex["translation"] == "") and zh_fill:
                         conn.execute("UPDATE figure_labels SET translation=?, updated_at=? WHERE label_id=?", (zh_fill, now, lid))
 
-    def get_page_meta(self, doc_id: str, page_number: int) -> dict[str, Any]:
+    def get_page_meta(self, doc_id: str, page_number: int, sync_labels: bool = True) -> dict[str, Any]:
         geom = self._raw_geometry(doc_id, page_number)
-        want_lids = {v["label_id"] for v in geom["figure_labels_geom"]}
-        have_rows = self.db.query_all(
-            "SELECT label_id FROM figure_labels WHERE document_id=? AND page_number=? AND origin='vector'",
-            (doc_id, page_number),
-        )
-        have_lids = {r["label_id"] for r in have_rows}
-        if want_lids != have_lids:
-            self._sync_vector_labels_to_db(doc_id, page_number, geom)
-        else:
-            # Sync translations for non-manual vector labels in case body item got translated later.
-            self._sync_vector_label_translations(doc_id, geom)
+        if sync_labels:
+            want_lids = {v["label_id"] for v in geom["figure_labels_geom"]}
+            have_rows = self.db.query_all(
+                "SELECT label_id FROM figure_labels WHERE document_id=? AND page_number=? AND origin='vector'",
+                (doc_id, page_number),
+            )
+            have_lids = {r["label_id"] for r in have_rows}
+            if want_lids != have_lids:
+                self._sync_vector_labels_to_db(doc_id, page_number, geom)
+            else:
+                # Sync translations for non-manual vector labels in case body item got translated later.
+                self._sync_vector_label_translations(doc_id, geom)
 
         page_data = self.reader_service.get_page(doc_id, page_number)
         items_by_id = {it["id"]: it for it in page_data["items"]}
@@ -1590,6 +1857,18 @@ class LayoutService:
             "WHERE document_id=? AND page_number=? AND origin != 'marker'",
             (doc_id, page_number),
         )
+        if not sync_labels:
+            known_lids = {l["label_id"] for l in labels}
+            for g in geom.get("figure_labels_geom") or []:
+                if g["label_id"] not in known_lids:
+                    labels.append({
+                        "label_id": g["label_id"],
+                        "bbox_json": json_dumps(g["bbox"]),
+                        "origin": g.get("origin") or "vector",
+                        "source_text": g["source_text"],
+                        "translation": g.get("zh_from_db") or g["source_text"],
+                        "is_manually_edited": False,
+                    })
         fig_labels_out = []
         for l in labels:
             b = json_loads(l["bbox_json"], None)
@@ -1608,14 +1887,16 @@ class LayoutService:
             })
             boxes[f"fl:{l['label_id']}"] = [_rect_list(r)]
 
+        self.schedule_ocr_for_page(doc_id, page_number)  # Self-guarded: policy + user-downloaded runtime + dedup
         ocr_done = self._is_ocr_done(doc_id, page_number) or not bool(geom["raster_regions"])
+        policy_on = bool(self.effective_ocr_policy()["enabled"])
         return {
             "page_number": page_number,
             "width": geom["width"],
             "height": geom["height"],
             "boxes": boxes,
             "figure_labels": fig_labels_out,
-            "ocr_needed": (not ocr_done) and (not self.is_ocr_preparing(doc_id, page_number)),
+            "ocr_needed": (not ocr_done) and policy_on and (not self.is_ocr_preparing(doc_id, page_number)),
             "ocr_running": self.is_ocr_preparing(doc_id, page_number),
             "ocr_done": ocr_done,
         }
@@ -1630,16 +1911,120 @@ class LayoutService:
                         (zh, utc_now(), v["label_id"]),
                     )
 
+    def effective_ocr_policy(self) -> dict[str, Any]:
+        """Resolve per-route bitmap OCR policy: three independent flags, ALL default False (no OCR by default).
+
+        Each provider route (ct2_nmt / llama_cpp / external_api) has its own boolean in translation settings:
+        ocr_enabled_nmt, ocr_enabled_llama, ocr_enabled_api. Only the active provider's own flag applies.
+        When enabled, recognition uses the single OCR model (GLM-OCR) after RapidOCR box detection; labels are
+        translated by the active provider's text translator. Native vector labels never enter OCR.
+        """
+        from ..config import supports_local_llama
+
+        tr = self.settings_service.get_group("translation")
+
+        mm = self.model_manager
+        if getattr(mm, "provider_override", None) is not None:
+            provider = "ct2_nmt" if getattr(mm.provider_override, "kind", None) == "ct2_nmt" else "llama_cpp"
+        else:
+            provider = str(self.settings_service.get_group("model").get("provider") or "ct2_nmt")
+
+        if not supports_local_llama():
+            return {
+                "enabled": False, "recognizer": "", "provider": provider,
+                "prerequisites_ready": False, "missing": "intel_build",
+                "reason": "当前版本直接翻译正文与原生标签。",
+            }
+
+        flag_key = (
+            "ocr_enabled_nmt" if provider == "ct2_nmt"
+            else ("ocr_enabled_api" if provider == "external_api" else "ocr_enabled_llama")
+        )
+        flag_on = bool(tr.get(flag_key, False))
+        base = {"provider": provider, "flag_key": flag_key, "flag_on": flag_on}
+
+        if not flag_on:
+            return {**base, "enabled": False, "recognizer": "", "prerequisites_ready": False, "missing": "disabled_for_route",
+                    "reason": "当前路线未开启图内文字识别（高级设置中可独立开启）；正文与原生矢量标签直接翻译。"}
+
+        runtime_ready = self.ocr_runtime.is_installed()
+        glm_ready = self.ocr_service.resolve_files() is not None
+        if not runtime_ready:
+            return {**base, "enabled": True, "recognizer": "glm", "prerequisites_ready": False, "missing": "ocr_runtime",
+                    "reason": "本路线已开启图内识别，但组件尚未下载（在本页「高级设置」中下载后自动生效）。"}
+        if not glm_ready:
+            return {**base, "enabled": True, "recognizer": "glm", "prerequisites_ready": False, "missing": "glm_weights",
+                    "reason": "本路线已开启图内识别，还需下载识别模型（在本页「高级设置」中下载后自动生效）。"}
+        return {**base, "enabled": True, "recognizer": "glm", "prerequisites_ready": True, "missing": "",
+                "reason": "本路线图内文字识别已生效：仅处理位图内像素文字，翻译由当前正文翻译引擎完成。"}
+
     def schedule_ocr_for_page(self, doc_id: str, page_number: int) -> bool:
-        if self._shutting_down or self.is_ocr_preparing(doc_id, page_number) or self._is_ocr_done(doc_id, page_number):
+        """Thread-safe OCR scheduler (safe to call from asyncio loop or to_thread worker threads)."""
+        if self._shutting_down or self._is_ocr_done(doc_id, page_number):
+            return False
+        key = f"{doc_id}:{page_number}"
+        with self._ocr_gate:
+            if key in self._ocr_pending:
+                return False
+        policy = self.effective_ocr_policy()
+        if not policy["enabled"] or not policy["prerequisites_ready"]:
+            return False
+        if not self.ocr_runtime.is_installed():
+            return False
+        self.ocr_runtime.activate()
+        if self.is_ocr_preparing(doc_id, page_number):
             return False
         geom = self._raw_geometry(doc_id, page_number)
         if not geom["raster_regions"]:
             return False
-        task = asyncio.create_task(self._prepare_page_ocr_async(doc_id, page_number), name=f"fig-ocr-{doc_id[:6]}-{page_number}")
-        self._prep_tasks[f"{doc_id}:{page_number}"] = task
-        task.add_done_callback(lambda t: self._on_prep_done(doc_id, page_number, t))
+
+        loop = self._ocr_loop
+        if loop is None or loop.is_closed():
+            try:
+                loop = asyncio.get_running_loop()
+                self._ocr_loop = loop
+            except RuntimeError:
+                return False
+
+        with self._ocr_gate:
+            if key in self._ocr_pending:
+                return False
+            self._ocr_pending.add(key)
+
+        def _launch() -> None:
+            with self._ocr_gate:
+                self._ocr_pending.discard(key)
+            if self._shutting_down:
+                return
+            existing = self._prep_tasks.get(key)
+            if existing is not None and not existing.done():
+                return
+            t = asyncio.create_task(self._prepare_page_ocr_async(doc_id, page_number), name=f"fig-ocr-{doc_id[:6]}-{page_number}")
+            self._prep_tasks[key] = t
+            t.add_done_callback(lambda task: self._on_ocr_task_done(key, doc_id, page_number, task))
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _launch()
+        else:
+            loop.call_soon_threadsafe(_launch)
         return True
+
+    def _on_ocr_task_done(self, key: str, doc_id: str, page_number: int, task: asyncio.Task) -> None:
+        with self._ocr_gate:
+            self._ocr_pending.discard(key)
+        self._on_prep_done(doc_id, page_number, task)
+
+    @staticmethod
+    def _rapid_full_threadsafe(arr) -> list:
+        """Run full RapidOCR pipeline (det + cls + rec) on a numpy BGR/RGB image; returns list of [box, text, score]."""
+        ocr = _get_rapid_ocr()
+        with _DET_RUN_LOCK:
+            out, _ = ocr(arr)
+            return list(out) if out else []
 
     def _on_prep_done(self, doc_id: str, page_number: int, t: asyncio.Task) -> None:
         try:
@@ -1653,72 +2038,130 @@ class LayoutService:
     async def _prepare_page_ocr_async(self, doc_id: str, page_number: int) -> None:
         import numpy as np
 
-        try:
-            geom = self._raw_geometry(doc_id, page_number)
-            regions = list(geom["raster_regions"])
-            pdf_path = self.doc_service.pdf_path_for(self.doc_service.get_row(doc_id, include_deleted=True))
+        policy = self.effective_ocr_policy()
+        if not policy["enabled"] or not policy["prerequisites_ready"]:
+            return
+        recognizer_kind = str(policy.get("recognizer") or "")
 
-            # Run OCR recognition per figure zone with bounded concurrency (sequential per page is fine).
-            for rr in regions:
-                r_img = _to_rect(rr["bbox"])
-                if r_img is None or r_img.width < 50 or r_img.height < 30:
-                    continue
-                dpi_det = 170
-                with pymupdf.open(str(pdf_path)) as pdf:
-                    page = pdf.load_page(page_number - 1)
-                    pix = page.get_pixmap(dpi=dpi_det, clip=r_img, alpha=False)
-                    full_pix = page.get_pixmap(dpi=100, alpha=False)
-                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n).copy()
-                try:
-                    det_out = await asyncio.wait_for(asyncio.to_thread(self._detect_boxes_threadsafe, arr), timeout=25.0)
-                except Exception as exc:
-                    logger.info("RapidOCR detection timeout/error on p%s: %s", page_number, exc)
-                    continue
+        # Serialize whole-page OCR passes (max 1 page in flight) so prefetching many pages never piles up models/CPU.
+        if self._ocr_sem is None:
+            self._ocr_sem = asyncio.Semaphore(1)
+        async with self._ocr_sem:
+            if self._shutting_down:
+                return
+            policy2 = self.effective_ocr_policy()
+            if not policy2["enabled"] or not policy2["prerequisites_ready"]:
+                return
+            recognizer_kind = str(policy2.get("recognizer") or recognizer_kind)
 
-                scale = dpi_det / 72.0
-                raw_boxes: list[pymupdf.Rect] = []
-                for box in det_out:
-                    pts = np.array(box).reshape(-1, 2)
-                    x0, y0 = float(pts[:, 0].min()), float(pts[:, 1].min())
-                    x1, y1 = float(pts[:, 0].max()), float(pts[:, 1].max())
-                    pr = pymupdf.Rect(r_img.x0 + x0 / scale, r_img.y0 + y0 / scale, r_img.x0 + x1 / scale, r_img.y0 + y1 / scale)
-                    if pr.width < 12 or pr.height < 5:
-                        continue
-                    # Skip boxes overlapping vector text lines already in PDF text layer.
-                    if any(_rect_overlap_of(pr, pymupdf.Rect(vl[0] - 2.0, vl[1] - 1.5, vl[2] + 2.0, vl[3] + 1.5)) > 0.05 for vl in geom["vector_lines"]):
-                        continue
-                    raw_boxes.append(pr)
+            try:
+                geom = self._raw_geometry(doc_id, page_number)
+                regions = list(geom["raster_regions"])
+                pdf_path = self.doc_service.pdf_path_for(self.doc_service.get_row(doc_id, include_deleted=True))
 
-                groups = self._group_ocr_boxes(raw_boxes)
-                with pymupdf.open(str(pdf_path)) as pdf:
-                    page = pdf.load_page(page_number - 1)
-                    for grect in groups[:40]:
-                        crop = pymupdf.Rect(grect.x0 - 2.5, grect.y0 - 1.5, grect.x1 + 2.5, grect.y1 + 1.5) & page.rect
-                        if crop.width < 6 or crop.height < 4:
+                if recognizer_kind == "rapid":
+                    # Pure CPU RapidOCR full pipeline (det + cls + rec), zero llama / GLM-OCR process involved.
+                    for rr in regions:
+                        if self._shutting_down:
+                            break
+                        r_img = _to_rect(rr["bbox"])
+                        if r_img is None or r_img.width < 50 or r_img.height < 30:
                             continue
-                        cpix = page.get_pixmap(dpi=220, clip=crop, alpha=False)
-                        png_bytes = cpix.tobytes("png")
+                        dpi_det = 170
+                        with pymupdf.open(str(pdf_path)) as pdf:
+                            page = pdf.load_page(page_number - 1)
+                            pix = page.get_pixmap(dpi=dpi_det, clip=r_img, alpha=False)
+                            full_pix = page.get_pixmap(dpi=100, alpha=False)
+                        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].copy()
                         try:
-                            text = await asyncio.wait_for(self.ocr_service.recognize_text(png_bytes), timeout=45.0)
+                            full_out = await asyncio.wait_for(asyncio.to_thread(self._rapid_full_threadsafe, arr), timeout=25.0)
                         except Exception as exc:
-                            logger.info("GLM-OCR recognition skipped on p%s: %s", page_number, exc)
+                            logger.info("RapidOCR full recognition skipped on p%s: %s", page_number, exc)
                             continue
-                        clean = re.sub(r"\s+", " ", text).strip(" \t\r\n•·-—")
-                        if len(clean) < 2 or not re.search(r"[A-Za-z\u4e00-\u9fff]", clean):
+                        scale = dpi_det / 72.0
+                        for entry in full_out[:40]:
+                            try:
+                                box, text, score = entry[0], str(entry[1] or ""), float(entry[2] or 0.0)
+                            except Exception:
+                                continue
+                            if score < 0.45:
+                                continue
+                            clean = re.sub(r"\s+", " ", text).strip(" \t\r\n•·-—")
+                            if len(clean) < 2 or not re.search(r"[A-Za-z]", clean):
+                                continue
+                            pts = np.array(box).reshape(-1, 2)
+                            x0, y0 = float(pts[:, 0].min()), float(pts[:, 1].min())
+                            x1, y1 = float(pts[:, 0].max()), float(pts[:, 1].max())
+                            pr = pymupdf.Rect(r_img.x0 + x0 / scale, r_img.y0 + y0 / scale, r_img.x0 + x1 / scale, r_img.y0 + y1 / scale)
+                            if pr.width < 10 or pr.height < 4:
+                                continue
+                            if any(_rect_overlap_of(pr, pymupdf.Rect(vl[0] - 2.0, vl[1] - 1.5, vl[2] + 2.0, vl[3] + 1.5)) > 0.05 for vl in geom["vector_lines"]):
+                                continue
+                            bg = self._sample_bg_color(full_pix, pr)
+                            self._save_ocr_label(doc_id, page_number, pr, clean, list(bg))
+                else:
+                    # GLM-OCR visual recognition (llama default route): RapidOCR det boxes -> GLM-OCR crop recognition.
+                    for rr in regions:
+                        if self._shutting_down:
+                            break
+                        r_img = _to_rect(rr["bbox"])
+                        if r_img is None or r_img.width < 50 or r_img.height < 30:
                             continue
-                        bg = self._sample_bg_color(full_pix, grect)
-                        self._save_ocr_label(doc_id, page_number, grect, clean, list(bg))
+                        dpi_det = 170
+                        with pymupdf.open(str(pdf_path)) as pdf:
+                            page = pdf.load_page(page_number - 1)
+                            pix = page.get_pixmap(dpi=dpi_det, clip=r_img, alpha=False)
+                            full_pix = page.get_pixmap(dpi=100, alpha=False)
+                        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n).copy()
+                        try:
+                            det_out = await asyncio.wait_for(asyncio.to_thread(self._detect_boxes_threadsafe, arr), timeout=25.0)
+                        except Exception as exc:
+                            logger.info("RapidOCR detection timeout/error on p%s: %s", page_number, exc)
+                            continue
 
-            # Translate all untranslated figure labels (vector labels missing zh_from_db + new OCR labels).
-            await self._translate_pending_figure_labels(doc_id, page_number)
-            self._mark_ocr_done(doc_id, page_number)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Figure OCR preparation error on page %s: %s", page_number, exc)
-            self._mark_ocr_done(doc_id, page_number)
-        finally:
-            self._emit("page.layout_updated", {"document_id": doc_id, "page_number": page_number, "reason": "figure_ocr_finished"})
+                        scale = dpi_det / 72.0
+                        raw_boxes: list[pymupdf.Rect] = []
+                        for box in det_out:
+                            pts = np.array(box).reshape(-1, 2)
+                            x0, y0 = float(pts[:, 0].min()), float(pts[:, 1].min())
+                            x1, y1 = float(pts[:, 0].max()), float(pts[:, 1].max())
+                            pr = pymupdf.Rect(r_img.x0 + x0 / scale, r_img.y0 + y0 / scale, r_img.x0 + x1 / scale, r_img.y0 + y1 / scale)
+                            if pr.width < 12 or pr.height < 5:
+                                continue
+                            if any(_rect_overlap_of(pr, pymupdf.Rect(vl[0] - 2.0, vl[1] - 1.5, vl[2] + 2.0, vl[3] + 1.5)) > 0.05 for vl in geom["vector_lines"]):
+                                continue
+                            raw_boxes.append(pr)
+
+                        groups = self._group_ocr_boxes(raw_boxes)
+                        with pymupdf.open(str(pdf_path)) as pdf:
+                            page = pdf.load_page(page_number - 1)
+                            for grect in groups[:40]:
+                                crop = pymupdf.Rect(grect.x0 - 2.5, grect.y0 - 1.5, grect.x1 + 2.5, grect.y1 + 1.5) & page.rect
+                                if crop.width < 6 or crop.height < 4:
+                                    continue
+                                cpix = page.get_pixmap(dpi=220, clip=crop, alpha=False)
+                                png_bytes = cpix.tobytes("png")
+                                try:
+                                    text = await asyncio.wait_for(self.ocr_service.recognize_text(png_bytes), timeout=45.0)
+                                except Exception as exc:
+                                    logger.info("GLM-OCR recognition skipped on p%s: %s", page_number, exc)
+                                    continue
+                                clean = re.sub(r"\s+", " ", text).strip(" \t\r\n•·-—")
+                                if len(clean) < 2 or not re.search(r"[A-Za-z\u4e00-\u9fff]", clean):
+                                    continue
+                                bg = self._sample_bg_color(full_pix, grect)
+                                self._save_ocr_label(doc_id, page_number, grect, clean, list(bg))
+
+                # Translate new OCR labels (+ untranslated vector labels) via active provider (NMT direct / LLM prompt).
+                await self._translate_pending_figure_labels(doc_id, page_number)
+                self._mark_ocr_done(doc_id, page_number)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Figure OCR preparation error on page %s: %s", page_number, exc)
+                self._mark_ocr_done(doc_id, page_number)
+            finally:
+                self._emit("page.layout_updated", {"document_id": doc_id, "page_number": page_number, "reason": "figure_ocr_finished"})
 
     def _detect_boxes_threadsafe(self, arr) -> list:
         ocr = _get_rapid_ocr()  # Uses separate _DET_INIT_LOCK -> never nested deadlock with _DET_RUN_LOCK.
@@ -1787,7 +2230,10 @@ class LayoutService:
         with self.db.connect(write=True) as conn:
             existing = conn.execute("SELECT label_id, is_manually_edited FROM figure_labels WHERE label_id=?", (lid,)).fetchone()
             if existing:
-                conn.execute("UPDATE figure_labels SET source_text=?, bg_color_json=?, updated_at=? WHERE label_id=? AND is_manually_edited=0", (text, json_dumps(bg), utc_now(), lid))
+                conn.execute(
+                    "UPDATE figure_labels SET source_text=?, translation=CASE WHEN COALESCE(source_text,'') != ? THEN NULL ELSE translation END, bg_color_json=?, updated_at=? WHERE label_id=? AND is_manually_edited=0",
+                    (text, text, json_dumps(bg), utc_now(), lid),
+                )
             else:
                 conn.execute(
                     "INSERT INTO figure_labels(label_id, document_id, page_number, bbox_json, origin, source_text, translation, is_manually_edited, bg_color_json, updated_at) "
@@ -1842,6 +2288,52 @@ class LayoutService:
         async def _run_batch_once(rows_sub: list[dict]) -> None:
             if not rows_sub:
                 return
+            # NMT path: direct label translation with literal segmentation — never send Chinese JSON prompts
+            # to a seq2seq model (it cannot follow prompt instructions and would output non-JSON gibberish).
+            if getattr(provider, "kind", None) == "ct2_nmt":
+                from .translator import BatchItem, TranslationEngine
+
+                engine = TranslationEngine(provider)
+                for chunk_start in range(0, len(rows_sub), 32):
+                    chunk = rows_sub[chunk_start : chunk_start + 32]
+                    try:
+                        items = [BatchItem(sentence_id=r["label_id"], source_text=r["source_text"], kind="label") for r in chunk]
+                        outs, _ = await engine.translate_batch(items)
+                        by_id = {o.sentence_id: o.translation for o in outs}
+                        with self.db.connect(write=True) as conn:
+                            for r in chunk:
+                                z_clean = _clean_zh_text((by_id.get(r["label_id"]) or "").strip())
+                                if z_clean and "__AC" not in z_clean:
+                                    conn.execute(
+                                        "UPDATE figure_labels SET translation=?, updated_at=? WHERE label_id=? AND is_manually_edited=0",
+                                        (z_clean, utc_now(), r["label_id"]),
+                                    )
+                    except Exception as exc:
+                        logger.info("NMT figure label batch failed: %s", exc)
+                return
+            # PLaMo PFML3 path: labels are translated one-by-one in PFML3 (never via JSON prompt chat).
+            if getattr(provider, "model_profile", None) == "plamo_pfml3" and getattr(provider, "complete_text", None) is not None:
+                from .translator import BatchItem, TranslationEngine
+
+                engine = TranslationEngine(provider, prompt_profile="plamo_pfml3")
+                conc = 4 if getattr(provider, "model_profile", None) == "plamo_pfml3" else 2
+                for chunk_start in range(0, len(rows_sub), 16):
+                    chunk = rows_sub[chunk_start : chunk_start + 16]
+                    try:
+                        items = [BatchItem(sentence_id=r["label_id"], source_text=r["source_text"], kind="label") for r in chunk]
+                        outs, _ = await engine.translate_batch(items, provider_settings={"plamo_parallelism": conc})
+                        by_id = {o.sentence_id: o.translation for o in outs}
+                        with self.db.connect(write=True) as conn:
+                            for r in chunk:
+                                z_clean = _clean_zh_text((by_id.get(r["label_id"]) or "").strip())
+                                if z_clean and "<|plamo" not in z_clean and "__AC" not in z_clean:
+                                    conn.execute(
+                                        "UPDATE figure_labels SET translation=?, updated_at=? WHERE label_id=? AND is_manually_edited=0",
+                                        (z_clean, utc_now(), r["label_id"]),
+                                    )
+                    except Exception as exc:
+                        logger.info("PLaMo figure label batch failed: %s", exc)
+                return
             for chunk_start in range(0, len(rows_sub), 10):
                 chunk = rows_sub[chunk_start : chunk_start + 10]
                 prots = [protect_text(r["source_text"]) for r in chunk]
@@ -1894,7 +2386,7 @@ class LayoutService:
 
         # Final single-string plain fallback for stubborn missing rows (never leave NULL due to batch omission).
         ids = [r["label_id"] for r in todo_rows]
-        if ids:
+        if ids and not (getattr(provider, "model_profile", None) == "plamo_pfml3"):
             ph = ",".join("?" for _ in ids)
             stragglers = self.db.query_all(
                 f"SELECT label_id, source_text FROM figure_labels WHERE label_id IN ({ph}) AND (translation IS NULL OR translation='') AND is_manually_edited=0",
@@ -2070,22 +2562,8 @@ class LayoutService:
                                 prev_end_x = None
                         _flush_run(cur_run, run_boxes)
 
-            merged_boxes: list[pymupdf.Rect] = []
-            for rb in run_boxes:
-                merged_boxes.append(pymupdf.Rect(rb.x0 - 0.9, rb.y0 - 0.7, rb.x1 + 0.9, rb.y1 + 0.7))
-            cascaded = True
-            while cascaded:
-                cascaded = False
-                for i in range(len(merged_boxes)):
-                    for j in range(i + 1, len(merged_boxes)):
-                        inter = merged_boxes[i] & merged_boxes[j]
-                        if not inter.is_empty and inter.width > 0.05 and inter.height > 0.05:
-                            merged_boxes[i] = merged_boxes[i] | merged_boxes[j]
-                            merged_boxes.pop(j)
-                            cascaded = True
-                            break
-                    if cascaded:
-                        break
+            padded_boxes = [pymupdf.Rect(rb.x0 - 0.9, rb.y0 - 0.7, rb.x1 + 0.9, rb.y1 + 0.7) for rb in run_boxes]
+            merged_boxes = _merge_rect_boxes_fast(padded_boxes)
 
             if merged_boxes:
                 for rb in merged_boxes:
@@ -2529,10 +3007,12 @@ class LayoutService:
 
     def _draw_fitted(self, page: pymupdf.Page, u: dict[str, Any], text: str, font_style_override: str | None = None, is_label: bool = False) -> None:
         lay = self._compute_unit_layout(u, text, font_style_override=font_style_override, is_label=is_label, page_w=float(page.rect.width))
+        fname, ffile = _draw_font_for_text(text, lay["fname"], lay["ffile"])
+        _ensure_cjk_widths_cached(page, fname, ffile)
         for item in lay["lines"]:
             page.insert_text(
                 (item["x"], item["y"]), item["text"],
-                fontname=lay["fname"], fontfile=lay["ffile"], fontsize=lay["fs"], color=lay["color"], overlay=True,
+                fontname=fname, fontfile=ffile, fontsize=lay["fs"], color=lay["color"], overlay=True,
             )
 
     # ---------- Export full layout-preserved dual PDF (图1原页+译文页并排) ----------
@@ -2574,6 +3054,243 @@ class LayoutService:
             out.close()
             src.close()
 
+    def _vector_pdf_sig(self, doc_id: str, row: dict[str, Any]) -> str:
+        h = hashlib.sha1()
+        h.update(f"vpdf3:{LAYOUT_ENGINE_REV}:{self._parse_sig(doc_id)}:{str(row.get('sha256') or '')[:16]}\n".encode("utf-8"))
+        for s in self.db.query_all(
+            "SELECT sentence_id, revision, final_translation, translation_status FROM sentences WHERE document_id=? ORDER BY sentence_id",
+            (doc_id,),
+        ):
+            h.update(f"s:{s['sentence_id']}:{s['revision']}:{s['translation_status']}:{s['final_translation'] or ''}\n".encode("utf-8"))
+        for g in self.db.query_all(
+            "SELECT id, custom_translation FROM alignment_groups WHERE document_id=? ORDER BY id",
+            (doc_id,),
+        ):
+            h.update(f"g:{g['id']}:{g['custom_translation'] or ''}\n".encode("utf-8"))
+        for l in self.db.query_all(
+            "SELECT label_id, translation, is_manually_edited FROM figure_labels WHERE document_id=? AND origin != 'marker' ORDER BY label_id",
+            (doc_id,),
+        ):
+            h.update(f"l:{l['label_id']}:{l['translation'] or ''}:{l['is_manually_edited']}\n".encode("utf-8"))
+        return h.hexdigest()[:20]
+
+    def has_full_translated_vector_pdf(self, doc_id: str) -> dict[str, Any]:
+        row = self.doc_service.get_row(doc_id, include_deleted=False)
+        sha8 = (row.get("sha256") or "nohash")[:12]
+        sig = self._vector_pdf_sig(doc_id, row)
+        target = self._cache_dir("translated_vector_pdf") / f"{doc_id}-{sha8}-{sig}.pdf"
+        ready = target.is_file() and target.stat().st_size > 200
+        return {"cached_full": ready, "page_count": int(row.get("page_count") or 0)}
+
+    def build_translated_vector_pdf_preview(self, doc_id: str) -> tuple[Path, str, int, int, bool]:
+        """Fast first-chunk vector PDF: full page count preserved, first 3 pages translated immediately.
+
+        Returns (path, etag, page_count, preview_pages, is_full). If the full cached PDF already exists,
+        returns the full PDF directly with is_full=True.
+        """
+        row = self.doc_service.get_row(doc_id, include_deleted=False)
+        pdf_path = self.doc_service.pdf_path_for(row)
+        sha8 = (row.get("sha256") or "nohash")[:12]
+        sig = self._vector_pdf_sig(doc_id, row)
+        cache_dir = self._cache_dir("translated_vector_pdf")
+        full_target = cache_dir / f"{doc_id}-{sha8}-{sig}.pdf"
+        page_count = int(row.get("page_count") or 0) or 1
+        if full_target.is_file() and full_target.stat().st_size > 200:
+            return full_target, f'"{doc_id[:12]}-{sha8}-{sig}"', page_count, page_count, True
+
+        preview_n = max(1, min(2, page_count))
+        etag = f'"preview-{doc_id[:12]}-{sha8}-{sig}"'
+        ptarget = cache_dir / f"{doc_id}-{sha8}-preview-{sig}.pdf"
+        if ptarget.is_file() and ptarget.stat().st_size > 200:
+            return ptarget, etag, page_count, preview_n, False
+
+        work = pymupdf.open(str(pdf_path))
+        tmp_p = ptarget.with_name(f".{ptarget.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            page_count = len(work)
+            preview_n = max(1, min(2, page_count))
+            for pn in range(1, preview_n + 1):
+                geom = self._raw_geometry(doc_id, pn)
+                page_data = self.reader_service.get_page(doc_id, pn)
+                items_by_id = {it["id"]: it for it in page_data["items"]}
+                if geom.get("items_by_id"):
+                    items_by_id.update(geom["items_by_id"])
+                db_labels = self.db.query_all(
+                    "SELECT label_id, bbox_json, origin, source_text, translation, is_manually_edited, bg_color_json FROM figure_labels WHERE document_id=? AND page_number=? AND origin != 'marker'",
+                    (doc_id, pn),
+                )
+                geom_vlabels = {v["label_id"]: v for v in geom["figure_labels_geom"]}
+                self._apply_translations_to_page(work[pn - 1], geom, items_by_id, db_labels, geom_vlabels)
+            work.set_metadata({"title": (row.get("title") or "Translex"), "creator": "Translex"})
+            try:
+                work.subset_fonts(verbose=False)
+            except Exception:
+                pass
+            if tmp_p.exists():
+                tmp_p.unlink()
+            work.save(str(tmp_p), garbage=4, deflate=True)
+        except Exception:
+            try:
+                if tmp_p.exists():
+                    tmp_p.unlink()
+            except OSError:
+                pass
+            raise
+        finally:
+            work.close()
+        os.replace(tmp_p, ptarget)
+        return ptarget, etag, page_count, preview_n, False
+
+    async def ensure_full_vector_pdf_async(self, doc_id: str) -> None:
+        """Schedule the full vector PDF build on the event loop (deduplicated) and emit SSE when done."""
+        row = self.doc_service.get_row(doc_id, include_deleted=False)
+        sig = self._vector_pdf_sig(doc_id, row)
+        key = f"{doc_id}:{sig}"
+        existing = self._vpdf_bg_tasks.get(key)
+        if existing is not None and not existing.done():
+            return
+
+        async def runner():
+            try:
+                await asyncio.to_thread(self.build_translated_vector_pdf, doc_id)
+                if not self._shutting_down:
+                    self._emit("vector_pdf.ready", {"document_id": doc_id})
+            except Exception:
+                logger.exception("Background full vector PDF build failed for %s", doc_id)
+            finally:
+                self._vpdf_bg_tasks.pop(key, None)
+
+        self._vpdf_bg_tasks[key] = asyncio.create_task(runner())
+
+    def build_translated_vector_pdf(self, doc_id: str) -> tuple[Path, str, int, bool]:
+        """Build and cache an on-disk single-page-per-original-page vector translated PDF.
+
+        Modifies one working copy of the source PDF in place so page mediaboxes stay exact,
+        fonts are shared once (no per-page duplication) and no Form XObject wrapper is introduced.
+        Output PDFs are content-addressed and atomically written to disk.
+        """
+        row = self.doc_service.get_row(doc_id, include_deleted=False)
+        pdf_path = self.doc_service.pdf_path_for(row)
+        sha8 = (row.get("sha256") or "nohash")[:12]
+        sig = self._vector_pdf_sig(doc_id, row)
+        etag = f'"{doc_id[:12]}-{sha8}-{sig}"'
+        cache_dir = self._cache_dir("translated_vector_pdf")
+        target = cache_dir / f"{doc_id}-{sha8}-{sig}.pdf"
+        if target.is_file() and target.stat().st_size > 200:
+            return target, etag, int(row.get("page_count") or 0), True
+
+        key = f"{doc_id}:{sha8}:{sig}"
+        with self._vpdf_locks_guard:
+            if len(self._vpdf_locks) > 64:
+                self._vpdf_locks.clear()
+            lock = self._vpdf_locks.setdefault(key, threading.Lock())
+
+        with lock:
+            if target.is_file() and target.stat().st_size > 200:
+                return target, etag, int(row.get("page_count") or 0), True
+
+            work = pymupdf.open(str(pdf_path))
+            tmp_target = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            page_count = 0
+            try:
+                page_count = len(work)
+                for pn in range(1, page_count + 1):
+                    geom = self._raw_geometry(doc_id, pn)
+                    page_data = self.reader_service.get_page(doc_id, pn)
+                    items_by_id = {it["id"]: it for it in page_data["items"]}
+                    if geom.get("items_by_id"):
+                        items_by_id.update(geom["items_by_id"])
+                    db_labels = self.db.query_all(
+                        "SELECT label_id, bbox_json, origin, source_text, translation, is_manually_edited, bg_color_json FROM figure_labels WHERE document_id=? AND page_number=? AND origin != 'marker'",
+                        (doc_id, pn),
+                    )
+                    geom_vlabels = {v["label_id"]: v for v in geom["figure_labels_geom"]}
+                    self._apply_translations_to_page(work[pn - 1], geom, items_by_id, db_labels, geom_vlabels)
+                work.set_metadata({
+                    "title": (row.get("title") or "Translex") + "（译文矢量页）",
+                    "creator": "Translex",
+                })
+                try:
+                    work.subset_fonts(verbose=False)
+                except Exception:
+                    pass
+                if tmp_target.exists():
+                    tmp_target.unlink()
+                work.save(str(tmp_target), garbage=4, deflate=True, clean=True)
+            except Exception:
+                try:
+                    if tmp_target.exists():
+                        tmp_target.unlink()
+                except OSError:
+                    pass
+                raise
+            finally:
+                work.close()
+
+            os.replace(tmp_target, target)
+
+        # Keep only the newest 3 cached versions per document to bound disk usage.
+        try:
+            peers = sorted(
+                (p for p in cache_dir.glob(f"{doc_id}-*.pdf") if not p.name.startswith(".")),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for stale in peers[3:]:
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+        return target, etag, page_count, False
+
+    def build_translated_vector_page(self, doc_id: str, page_number: int) -> tuple[bytes, str]:
+        """Render one translated vector PDF page in memory for instant per-page updates.
+
+        Uses the exact same geometry and drawing pipeline as build_translated_vector_pdf, but only
+        processes the requested page and never writes to disk, avoiding full-document rebuild latency.
+        """
+        row = self.doc_service.get_row(doc_id, include_deleted=False)
+        page_count = int(row.get("page_count") or 0)
+        pn = int(page_number)
+        if pn < 1 or (page_count > 0 and pn > page_count):
+            raise AppError(404, "页码超出范围。", "PAGE_OUT_OF_RANGE")
+
+        pdf_path = self.doc_service.pdf_path_for(row)
+        sha8 = (row.get("sha256") or "nohash")[:12]
+        geom = self._raw_geometry(doc_id, pn)
+        psig = self._page_text_sig(doc_id, pn)
+        etag = f'"vp1-{doc_id[:10]}-{sha8}-{pn}-{psig}"'
+
+        page_data = self.reader_service.get_page(doc_id, pn)
+        items_by_id = {it["id"]: it for it in page_data["items"]}
+        if geom.get("items_by_id"):
+            items_by_id.update(geom["items_by_id"])
+        db_labels = self.db.query_all(
+            "SELECT label_id, bbox_json, origin, source_text, translation, is_manually_edited, bg_color_json FROM figure_labels WHERE document_id=? AND page_number=? AND origin != 'marker'",
+            (doc_id, pn),
+        )
+        geom_vlabels = {v["label_id"]: v for v in geom["figure_labels_geom"]}
+
+        work = pymupdf.open(str(pdf_path))
+        try:
+            page_count = len(work)
+            if pn > page_count:
+                raise AppError(404, "页码超出范围。", "PAGE_OUT_OF_RANGE")
+            work.select([pn - 1])
+            self._apply_translations_to_page(work[0], geom, items_by_id, db_labels, geom_vlabels)
+            work.set_metadata({"title": (row.get("title") or "Translex"), "creator": "Translex"})
+            try:
+                work.subset_fonts(verbose=False)
+            except Exception:
+                pass
+            data = work.tobytes(garbage=3, deflate=True)
+        finally:
+            work.close()
+        return data, etag
+
     async def _label_translate_then_emit(self, doc_id: str, page_number: int) -> None:
         try:
             await self._translate_pending_figure_labels(doc_id, page_number)
@@ -2584,6 +3301,13 @@ class LayoutService:
 
     async def shutdown(self) -> None:
         self._shutting_down = True
+        try:
+            await self.ocr_runtime.shutdown()
+        except Exception:
+            pass
+        for t in list(self._vpdf_bg_tasks.values()):
+            t.cancel()
+        self._vpdf_bg_tasks.clear()
         for t in list(self._prep_tasks.values()):
             if not t.done():
                 t.cancel()

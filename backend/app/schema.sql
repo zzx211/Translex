@@ -177,23 +177,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_parse_one_active_per_doc
     ON parse_jobs(document_id) WHERE status IN ('queued','running');
 CREATE INDEX IF NOT EXISTS idx_parse_jobs_status ON parse_jobs(status, created_at);
 
-CREATE TABLE IF NOT EXISTS glossary_terms (
-    id TEXT PRIMARY KEY,
-    scope TEXT NOT NULL CHECK(scope IN ('global','document')),
-    document_id TEXT REFERENCES documents(id) ON DELETE CASCADE,
-    source_term TEXT NOT NULL,
-    target_term TEXT NOT NULL,
-    confirmed INTEGER NOT NULL DEFAULT 1 CHECK(confirmed IN (0,1)),
-    occurrences INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_glossary_global_unique
-    ON glossary_terms(lower(source_term)) WHERE scope = 'global';
-CREATE UNIQUE INDEX IF NOT EXISTS idx_glossary_doc_unique
-    ON glossary_terms(document_id, lower(source_term)) WHERE scope = 'document';
-CREATE INDEX IF NOT EXISTS idx_glossary_doc ON glossary_terms(scope, document_id);
-
 CREATE TABLE IF NOT EXISTS edit_history (
     id TEXT PRIMARY KEY,
     sentence_id TEXT NOT NULL REFERENCES sentences(sentence_id) ON DELETE CASCADE,

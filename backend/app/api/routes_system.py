@@ -6,22 +6,20 @@ from pathlib import Path
 from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse, Response
 
-from ..config import APP_VERSION
+import platform
+from ..config import APP_VERSION, supports_local_llama
 from ..schemas import (
     BackupFilenameRequest,
     ModelInstallRequest,
     ModelSwitchRequest,
     MigrationRequest,
     SettingsPatch,
-    TermCreate,
-    TermUpdate,
 )
 from ..utils import AppError, json_dumps
 from .deps import (
     get_broker,
     get_data_manager,
     get_doc_service,
-    get_glossary,
     get_model_manager,
     get_settings,
     get_worker,
@@ -152,6 +150,30 @@ async def probe_external_api(payload: dict | None = Body(None), settings=Depends
     }
 
 
+@router.post("/nmt/install", status_code=202)
+async def install_nmt_model(
+    auto_stop_llama: bool = Query(True),
+    settings=Depends(get_settings),
+    model_manager=Depends(get_model_manager),
+    worker=Depends(get_worker),
+):
+    """Download OPUS-MT CTranslate2 int8 model (~80MB) and make local NMT the active provider."""
+    settings.update_public({"model": {"provider": "ct2_nmt"}})
+    worker._model_check_cache = (0.0, False, "")
+    # Stop local llama BEFORE starting install task unless user explicitly chose 保留运行.
+    if auto_stop_llama:
+        await model_manager.stop_server(manual=False)
+    res = model_manager.start_nmt_install(auto_stop_llama=auto_stop_llama)
+    if getattr(worker, "_wake", None) is not None:
+        worker._wake.set()
+    return res
+
+
+@router.post("/nmt/cancel-install")
+async def cancel_nmt_install(model_manager=Depends(get_model_manager)):
+    return {"cancelled": model_manager.cancel_nmt_install()}
+
+
 # ---------- Settings ----------
 
 @router.get("/settings")
@@ -163,6 +185,8 @@ async def get_settings_route(request: Request, settings=Depends(get_settings)):
             "onboarding_completed": bool(settings.get_app_flag("onboarding_completed", False)),
             "data_dir": str(request.app.state.config.paths.root),
             "platform": "macOS",
+            "arch": platform.machine(),
+            "supports_llama": supports_local_llama(),
         },
     }
 
@@ -170,6 +194,7 @@ async def get_settings_route(request: Request, settings=Depends(get_settings)):
 @router.put("/settings")
 async def update_settings(
     body: SettingsPatch,
+    auto_stop_llama: bool = Query(True),
     settings=Depends(get_settings),
     model_manager=Depends(get_model_manager),
     worker=Depends(get_worker),
@@ -184,7 +209,12 @@ async def update_settings(
     model_manager._last_ext_health = (0.0, ("", "", ""), {})
 
     if new_provider == "external_api":
-        # Requirement: using third-party API automatically stops local llama translation model.
+        # External API always releases local translation llama (independent of OCR model choice).
+        await model_manager.stop_server(manual=False)
+        if getattr(worker, "_wake", None) is not None:
+            worker._wake.set()
+    elif new_provider == "ct2_nmt" and auto_stop_llama and old_provider != "ct2_nmt":
+        # Default behavior stops llama; native dialog passes auto_stop_llama=false when user chooses 保留运行.
         await model_manager.stop_server(manual=False)
         if getattr(worker, "_wake", None) is not None:
             worker._wake.set()
@@ -199,54 +229,6 @@ async def update_settings(
 async def complete_onboarding(settings=Depends(get_settings)):
     settings.set_app_flag("onboarding_completed", True)
     return {"onboarding_completed": True}
-
-
-# ---------- Glossary ----------
-
-@router.get("/glossary")
-async def list_glossary(
-    scope: str | None = Query(None),
-    document_id: str | None = Query(None),
-    glossary=Depends(get_glossary),
-):
-    return {"items": glossary.list_terms(scope=scope, document_id=document_id)}
-
-
-@router.post("/glossary", status_code=201)
-async def create_term(body: TermCreate, glossary=Depends(get_glossary)):
-    return glossary.save_term(
-        body.source_term,
-        body.target_term,
-        scope=body.scope,
-        document_id=body.document_id,
-        confirmed=body.confirmed,
-    )
-
-
-@router.patch("/glossary/{term_id}")
-async def update_term(term_id: str, body: TermUpdate, glossary=Depends(get_glossary)):
-    existing = next((t for t in glossary.list_terms() if t["id"] == term_id), None)
-    if not existing:
-        raise AppError(404, "术语不存在。", "TERM_NOT_FOUND")
-    return glossary.save_term(
-        body.source_term if body.source_term is not None else existing["source_term"],
-        body.target_term if body.target_term is not None else existing["target_term"],
-        scope=existing["scope"],
-        document_id=existing["document_id"],
-        confirmed=body.confirmed if body.confirmed is not None else bool(existing["confirmed"]),
-        term_id=term_id,
-    )
-
-
-@router.post("/glossary/{term_id}/confirm")
-async def confirm_term(term_id: str, glossary=Depends(get_glossary)):
-    return glossary.confirm_term(term_id)
-
-
-@router.delete("/glossary/{term_id}")
-async def delete_term(term_id: str, glossary=Depends(get_glossary)):
-    glossary.delete_term(term_id)
-    return {"deleted": True}
 
 
 # ---------- Data management ----------
@@ -314,6 +296,34 @@ async def migrate_data(body: MigrationRequest, dm=Depends(get_data_manager)):
 
 # ---------- Export ----------
 
+@router.get("/ocr/runtime/status")
+async def ocr_runtime_status(
+    layout=Depends(get_layout_service),
+    ocr=Depends(get_ocr_service),
+):
+    policy = layout.effective_ocr_policy()
+    glm_st = ocr.status()
+    st = layout.ocr_runtime.status()
+    st["policy"] = policy
+    st["glm"] = {
+        "installed": glm_st.get("installed", False),
+        "running": glm_st.get("running", False),
+        "state": glm_st.get("state", "not_installed"),
+        "download": glm_st.get("download", {}),
+    }
+    return st
+
+
+@router.post("/ocr/runtime/install")
+async def ocr_runtime_install(layout=Depends(get_layout_service)):
+    return layout.ocr_runtime.start_install(broker=layout.broker)
+
+
+@router.post("/ocr/runtime/cancel")
+async def ocr_runtime_cancel(layout=Depends(get_layout_service)):
+    return layout.ocr_runtime.cancel()
+
+
 @router.get("/model/ocr/status")
 async def ocr_status(ocr=Depends(get_ocr_service)):
     return ocr.status()
@@ -322,10 +332,19 @@ async def ocr_status(ocr=Depends(get_ocr_service)):
 @router.post("/model/ocr/install")
 async def ocr_install(ocr=Depends(get_ocr_service)):
     st = ocr.status()
+    if st.get("supported") is False:
+        raise AppError(400, "当前 Intel 精简版未启用此扩展组件。", "LLAMA_NOT_SUPPORTED")
     if st["installed"]:
         return {"started": False, "installed": True, "status": st}
     asyncio.create_task(ocr.ensure_downloaded())
     return {"started": True, "installed": False}
+
+
+@router.post("/model/ocr/stop")
+async def ocr_stop_server(ocr=Depends(get_ocr_service)):
+    """Stop ONLY the GLM-OCR model process (never touches the translation llama server)."""
+    await ocr.stop_server()
+    return ocr.status()
 
 
 @router.post("/model/ocr/cancel-download")

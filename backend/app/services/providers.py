@@ -78,7 +78,7 @@ class OpenAICompatibleLocalProvider(BaseModelProvider):
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=8.0 if self.allow_remote else 5.0, read=180.0, write=30.0, pool=10.0),
-                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
             )
         return self._client
 
@@ -182,3 +182,54 @@ class OpenAICompatibleLocalProvider(BaseModelProvider):
             return content
 
         raise ModelError("bad_response", "模型请求失败。")
+
+    async def complete_text(
+        self,
+        prompt: str,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        stop: list[str] | None = None,
+    ) -> str:
+        """Direct /v1/completions text generation (used by PFML3 translation models such as PLaMo)."""
+        client = self._get_client()
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "prompt": prompt,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+            "cache_prompt": True,
+        }
+        if stop:
+            payload["stop"] = stop
+
+        for _attempt in range(3):
+            try:
+                headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+                resp = await client.post(f"{self.base_url}/completions", json=payload, headers=headers)
+            except httpx.TimeoutException as exc:
+                raise ModelError("timeout", f"{self.label}响应超时。") from exc
+            except httpx.HTTPError as exc:
+                raise ModelError("offline", f"无法连接{self.label}服务：{exc}") from exc
+
+            if resp.status_code == 400 and "cache_prompt" in payload:
+                payload.pop("cache_prompt", None)
+                continue
+            if resp.status_code in (502, 503, 504):
+                raise ModelError("crash", f"{self.label}服务异常（HTTP {resp.status_code}）。")
+            if resp.status_code >= 500:
+                raise ModelError("crash", f"{self.label}推理异常（HTTP {resp.status_code}）。")
+            if resp.status_code >= 400:
+                raise ModelError("bad_response", f"{self.label}拒绝了请求（HTTP {resp.status_code}）：{resp.text[:200]}")
+            try:
+                data = resp.json()
+                content = data["choices"][0]["text"]
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                raise ModelError("bad_response", f"{self.label}返回格式异常。") from exc
+            if not isinstance(content, str) or not content.strip():
+                raise ModelError("bad_response", f"{self.label}返回了空译文。")
+            return content
+
+        raise ModelError("bad_response", f"{self.label}请求失败。")
+
+

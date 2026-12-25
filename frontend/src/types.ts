@@ -221,18 +221,6 @@ export interface SearchMatch {
   translation_status: string;
 }
 
-export interface GlossaryTerm {
-  id: string;
-  scope: "global" | "document";
-  document_id: string | null;
-  source_term: string;
-  target_term: string;
-  confirmed: number;
-  occurrences: number;
-  created_at: string;
-  updated_at: string;
-}
-
 export interface ModelCatalogItem {
   key: string;
   name: string;
@@ -252,6 +240,9 @@ export interface ModelStatus {
   state: string;
   provider: string;
   provider_setting: string;
+  supports_llama?: boolean;
+  nmt_installed?: boolean;
+  nmt?: { installed?: boolean; beam_size?: number; size_mb?: number } | null;
   model_key: string;
   model_name: string;
   model_description: string;
@@ -338,7 +329,6 @@ export interface ModelSettings {
 export interface TranslationSettings {
   style: string;
   preserve_references: boolean;
-  auto_extract_terms: boolean;
   target_language: string;
   source_language: string;
   [key: string]: unknown;
@@ -361,6 +351,12 @@ export interface SettingsData {
   reading: ReadingSettings;
 }
 
+export interface SettingsPatch {
+  model?: Partial<ModelSettings>;
+  translation?: Partial<TranslationSettings>;
+  reading?: Partial<ReadingSettings>;
+}
+
 export interface SettingsResponse {
   settings: SettingsData;
   app: {
@@ -368,6 +364,7 @@ export interface SettingsResponse {
     onboarding_completed: boolean;
     data_dir: string;
     platform: string;
+    supports_llama?: boolean;
   };
 }
 

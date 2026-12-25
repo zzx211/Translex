@@ -4,13 +4,13 @@ import type {
   DocumentItem,
   DocumentListResponse,
   EditHistoryEntry,
-  GlossaryTerm,
   LibrarySummary,
   ModelStatus,
   PageResponse,
   SearchMatch,
   Sentence,
   SettingsData,
+  SettingsPatch,
   SettingsResponse,
   StorageInfo,
 } from "../types";
@@ -293,9 +293,17 @@ export const api = {
     apiMutateWithRetry(`/api/documents/${docId}/alignments/${groupId}/split`, { parts }),
   updateFigureLabel: (docId: string, labelId: string, text: string) =>
     apiMutateWithRetry<{ label_id: string; translation: string }>(`/api/documents/${docId}/figure-labels/${labelId}`, { text }, "PATCH"),
+  installNMT: (autoStopLlama = true) =>
+    apiMutateWithRetry<any>(`/api/nmt/install?auto_stop_llama=${autoStopLlama}`, {}, "POST"),
+  cancelNMT: () => apiMutateWithRetry<any>("/api/nmt/cancel-install", {}, "POST"),
   ocrStatus: () => apiGetWithMaintenanceRetry<any>("/api/model/ocr/status"),
   ocrInstall: () => apiMutateWithRetry<any>("/api/model/ocr/install", {}, "POST"),
+  ocrStop: () => apiMutateWithRetry<any>("/api/model/ocr/stop", {}, "POST"),
+  ocrCancelDownload: () => apiMutateWithRetry<any>("/api/model/ocr/cancel-download", {}, "POST"),
   ocrTest: () => apiMutateWithRetry<any>("/api/model/ocr/test", {}, "POST"),
+  ocrRuntimeStatus: () => apiGetWithMaintenanceRetry<any>("/api/ocr/runtime/status"),
+  ocrRuntimeInstall: () => apiMutateWithRetry<any>("/api/ocr/runtime/install", {}, "POST"),
+  ocrRuntimeCancel: () => apiMutateWithRetry<any>("/api/ocr/runtime/cancel", {}, "POST"),
   resetAlignment: (docId: string, groupId?: string, sentenceIds?: string[]) =>
     apiMutateWithRetry(`/api/documents/${docId}/alignments/reset`, {
       group_id: groupId ?? null,
@@ -329,21 +337,15 @@ export const api = {
     apiMutateWithRetry<any>("/api/model/external-probe", body || {}, "POST"),
 
   getSettings: () => apiGetWithMaintenanceRetry<SettingsResponse>("/api/settings"),
-  updateSettings: (patch: Partial<SettingsData>) =>
+  updateSettings: (patch: SettingsPatch) =>
     apiMutateWithRetry<{ settings: SettingsData }>("/api/settings", patch, "PUT"),
+  updateSettingsWithOptions: (patch: SettingsPatch, autoStopLlama = true) =>
+    apiMutateWithRetry<{ settings: SettingsData }>(
+      `/api/settings?auto_stop_llama=${autoStopLlama}`,
+      patch,
+      "PUT"
+    ),
   completeOnboarding: () => apiMutateWithRetry("/api/settings/onboarding/complete", {}),
-
-  glossary: (scope?: string, documentId?: string) => {
-    const q = new URLSearchParams();
-    if (scope) q.set("scope", scope);
-    if (documentId) q.set("document_id", documentId);
-    return apiGetWithMaintenanceRetry<{ items: GlossaryTerm[] }>(`/api/glossary?${q.toString()}`);
-  },
-  createTerm: (body: { source_term: string; target_term: string; scope: string; document_id?: string | null; confirmed?: boolean }) =>
-    apiMutateWithRetry<GlossaryTerm>("/api/glossary", body),
-  updateTerm: (id: string, body: { source_term?: string; target_term?: string; confirmed?: boolean }) => apiMutateWithRetry<GlossaryTerm>(`/api/glossary/${id}`, body, "PATCH"),
-  confirmTerm: (id: string) => apiMutateWithRetry<GlossaryTerm>(`/api/glossary/${id}/confirm`, {}),
-  deleteTerm: (id: string) => apiMutateWithRetry(`/api/glossary/${id}`, undefined, "DELETE"),
 
   storage: () => apiGetWithMaintenanceRetry<StorageInfo>("/api/data/storage"),
   backups: () => apiGetWithMaintenanceRetry<{ items: BackupItem[] }>("/api/data/backups"),

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, Request, Body
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 
 from ..schemas import (
     GroupEditRequest,
@@ -32,10 +32,24 @@ async def list_pages_summary(doc_id: str, reader=Depends(get_reader_service)):
 async def get_page(
     doc_id: str,
     page_number: int,
+    lite: bool = Query(False),
     reader=Depends(get_reader_service),
     doc_service=Depends(get_doc_service),
     layout=Depends(get_layout_service),
 ):
+    if lite:
+        result, sb, lmeta = await asyncio.gather(
+            asyncio.to_thread(reader.get_page, doc_id, page_number),
+            asyncio.to_thread(doc_service.page_sentence_bboxes, doc_id, page_number),
+            asyncio.to_thread(layout.get_page_meta, doc_id, page_number, False),
+        )
+        result["sentence_bboxes"] = sb
+        result["text_spans"] = []
+        result["links"] = []
+        result["translated_boxes"] = lmeta["boxes"]
+        result["figure_labels"] = lmeta["figure_labels"]
+        result["layout_flags"] = {"ocr_running": lmeta["ocr_running"], "ocr_done": lmeta["ocr_done"], "ocr_needed": lmeta["ocr_needed"]}
+        return result
     result = await asyncio.to_thread(reader.get_page, doc_id, page_number)
     result["sentence_bboxes"] = await asyncio.to_thread(doc_service.page_sentence_bboxes, doc_id, page_number)
     extra_tl = await asyncio.to_thread(doc_service.page_text_spans_and_links, doc_id, page_number)
@@ -46,6 +60,69 @@ async def get_page(
     result["figure_labels"] = lmeta["figure_labels"]
     result["layout_flags"] = {"ocr_running": lmeta["ocr_running"], "ocr_done": lmeta["ocr_done"], "ocr_needed": lmeta["ocr_needed"]}
     return result
+
+
+@router.get("/documents/{doc_id}/translated-vector-pdf/status")
+async def get_translated_vector_pdf_status(
+    doc_id: str,
+    layout=Depends(get_layout_service),
+):
+    return await asyncio.to_thread(layout.has_full_translated_vector_pdf, doc_id)
+
+
+@router.get("/documents/{doc_id}/translated-vector-pdf")
+async def get_translated_vector_pdf(
+    doc_id: str,
+    mode: str = Query("full"),
+    layout=Depends(get_layout_service),
+):
+    if mode == "preview":
+        path, etag, page_count, preview_pages, is_full = await asyncio.to_thread(layout.build_translated_vector_pdf_preview, doc_id)
+        if not is_full:
+            await layout.ensure_full_vector_pdf_async(doc_id)
+        return FileResponse(
+            str(path),
+            media_type="application/pdf",
+            headers={
+                "ETag": etag,
+                "X-Page-Count": str(page_count),
+                "X-Preview-Pages": str(preview_pages),
+                "X-Is-Full": "1" if is_full else "0",
+                "Cache-Control": "private, max-age=3600",
+                "Content-Disposition": f'inline; filename="{doc_id[:12]}-translated-preview.pdf"',
+            },
+        )
+    path, etag, page_count, _ = await asyncio.to_thread(layout.build_translated_vector_pdf, doc_id)
+    return FileResponse(
+        str(path),
+        media_type="application/pdf",
+        headers={
+            "ETag": etag,
+            "X-Page-Count": str(page_count),
+            "X-Preview-Pages": str(page_count),
+            "X-Is-Full": "1",
+            "Cache-Control": "private, max-age=3600",
+            "Content-Disposition": f'inline; filename="{doc_id[:12]}-translated-vector.pdf"',
+        },
+    )
+
+
+@router.get("/documents/{doc_id}/translated-vector-page/{page_number}")
+async def get_translated_vector_page_pdf(
+    doc_id: str,
+    page_number: int,
+    layout=Depends(get_layout_service),
+):
+    data, etag = await asyncio.to_thread(layout.build_translated_vector_page, doc_id, page_number)
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={
+            "ETag": etag,
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'inline; filename="{doc_id[:12]}-p{page_number}-vector.pdf"',
+        },
+    )
 
 
 @router.get("/documents/{doc_id}/translated-pages/{page_number}/image")
@@ -146,15 +223,63 @@ async def retranslate_sentence(
     reader=Depends(get_reader_service),
     worker=Depends(get_worker),
 ):
+    import asyncio
+
     row = reader.get_sentence(sentence_id)
     if not row:
         raise AppError(404, "句子不存在。", "SENTENCE_NOT_FOUND")
     replace_manual = body.replace_manual if body else False
-    result = await worker.retranslate_sentences_now(
-        row["document_id"], [sentence_id], force_replace_manual=replace_manual
+    background = bool(body.background) if body else False
+    doc_id = row["document_id"]
+    page_number = int(row["page_number"])
+
+    if not background:
+        # Default synchronous behavior preserved for web clients and existing API consumers.
+        result = await worker.retranslate_sentences_now(
+            doc_id, [sentence_id], force_replace_manual=replace_manual
+        )
+        fresh = reader.get_sentence(sentence_id)
+        return {"sentence": fresh, "result": result}
+
+    # Non-blocking mode: queue immediately, run via tracked background job (cancelled cleanly on shutdown),
+    # stream completion via SSE page.updated and apply per-sentence CAS on save.
+    inflight: set[str] = getattr(worker, "_retranslating_sentence_ids", None) or set()
+    worker._retranslating_sentence_ids = inflight
+    if sentence_id in inflight:
+        return {"started": True, "already_running": True, "sentence_id": sentence_id, "page_number": page_number}
+    inflight.add(sentence_id)
+    worker._emit(
+        "page.updated",
+        {"document_id": doc_id, "page_number": page_number, "status": "retranslate_queued", "sentence_ids": [sentence_id], "partial_batch": True},
     )
-    fresh = reader.get_sentence(sentence_id)
-    return {"sentence": fresh, "result": result}
+
+    async def _bg_sentence_job() -> None:
+        try:
+            await worker.retranslate_sentences_now(
+                doc_id, [sentence_id], force_replace_manual=replace_manual
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            message = exc.message if isinstance(exc, AppError) else str(exc)[:160]
+            worker._emit(
+                "page.updated",
+                {
+                    "document_id": doc_id,
+                    "page_number": page_number,
+                    "status": "retranslate_error",
+                    "sentence_ids": [sentence_id],
+                    "message": message,
+                    "partial_batch": True,
+                },
+            )
+        finally:
+            inflight.discard(sentence_id)
+
+    task = asyncio.create_task(_bg_sentence_job())
+    worker._explicit_jobs.add(task)
+    task.add_done_callback(worker._explicit_jobs.discard)
+    return {"started": True, "sentence_id": sentence_id, "page_number": page_number}
 
 
 @router.post("/documents/{doc_id}/pages/{page_number}/retranslate", status_code=202)
@@ -165,34 +290,37 @@ async def retranslate_page(
     request: Request = None,
     worker=Depends(get_worker),
 ):
+    import asyncio
+
     include_manual = body.include_manual if body else False
     data = reader_page_ids(request, doc_id, page_number)
     ids = data["sentence_ids"]
     if not ids:
         raise AppError(400, "本页暂无可翻译的句子。", "NO_SENTENCES_ON_PAGE")
 
-    import asyncio
+    pages_inflight: set[tuple[str, int]] = getattr(worker, "_retranslating_pages", None) or set()
+    worker._retranslating_pages = pages_inflight
+    key = (doc_id, page_number)
+    if key in pages_inflight:
+        return {"started": True, "already_running": True, "sentence_count": len(ids), "include_manual": include_manual}
+    pages_inflight.add(key)
 
     # Run per-batch in background so HTTP responds immediately and SSE streams incremental progress.
+    # Never spin forever on status='translating' (a stale/transient status must not deadlock page retranslation).
     async def job():
-        page_marked = False
         try:
-            while True:
-                with worker.db.connect(write=True) as conn:
-                    pg = conn.execute(
-                        "SELECT status FROM pages WHERE document_id=? AND page_number=?",
-                        (doc_id, page_number),
-                    ).fetchone()
-                    if pg and pg["status"] != "translating":
-                        conn.execute(
-                            "UPDATE pages SET status='translating', updated_at=? WHERE document_id=? AND page_number=?",
-                            (utc_now(), doc_id, page_number),
-                        )
-                        page_marked = True
-                        break
-                    if not pg:
-                        return
-                await asyncio.sleep(1.0)
+            with worker.db.connect(write=True) as conn:
+                pg = conn.execute(
+                    "SELECT page_id, status FROM pages WHERE document_id=? AND page_number=?",
+                    (doc_id, page_number),
+                ).fetchone()
+                if pg:
+                    conn.execute(
+                        "UPDATE pages SET status='translating', updated_at=? WHERE document_id=? AND page_number=?",
+                        (utc_now(), doc_id, page_number),
+                    )
+            worker._emit("page.status", {"document_id": doc_id, "page_number": page_number, "status": "translating", "partial_batch": True})
+
             batch_size = max(1, int(worker.settings.get_group("model").get("batch_sentences", 5)))
             for i in range(0, len(ids), batch_size):
                 if worker.maintenance_mode or worker._stop.is_set():
@@ -200,13 +328,20 @@ async def retranslate_page(
                 await worker.retranslate_sentences_now(
                     doc_id, ids[i : i + batch_size], force_replace_manual=include_manual
                 )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             message = exc.message if isinstance(exc, AppError) else str(exc)[:160]
             worker._emit(
                 "page.retranslate_error",
                 {"document_id": doc_id, "page_number": page_number, "message": message},
             )
+            worker._emit(
+                "page.updated",
+                {"document_id": doc_id, "page_number": page_number, "status": "retranslate_error", "message": message, "partial_batch": True},
+            )
         finally:
+            pages_inflight.discard(key)
             from ..services.document_service import recompute_document_stats
 
             with worker.db.connect(write=True) as conn:

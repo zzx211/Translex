@@ -21,7 +21,6 @@ from .utils import AppError, ensure_within, utc_now
 from .services.data_manager import DataManager
 from .services.document_service import DocumentService
 from .services.exporter import ExportService
-from .services.glossary import GlossaryService
 from .services.model_manager import ModelManager
 from .services.reader_service import ReaderService
 from .services.settings_service import SettingsService
@@ -71,14 +70,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     broker = EventBroker()
     settings = SettingsService(db)
-    glossary = GlossaryService(db)
     doc_service = DocumentService(db, config.paths, config, broker)
     # Bound after worker creation below.
     reader_service = ReaderService(db, broker)
     model_manager = ModelManager(config.paths, db, settings, broker)
     export_service = ExportService(db, doc_service, config.paths)
     worker = BackgroundWorker(
-        db, config.paths, config, settings, model_manager, glossary, reader_service, doc_service, broker
+        db, config.paths, config, settings, model_manager, reader_service, doc_service, broker
     )
     pf = config.pointer_file if config.pointer_file is not None else pointer_file_path()
     allow_switch = True if config.pointer_file is not None else (not config.locked_by_env)
@@ -117,6 +115,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         try:
             # Startup: recover interrupted tasks and begin worker loops.
             worker._loop = asyncio.get_running_loop()
+            layout_service._ocr_loop = asyncio.get_running_loop()
+            layout_service.ocr_runtime.activate()
             model_manager.on_ready = worker.notify_model_ready
             if config.auto_start_worker:
                 await worker.start()
@@ -177,7 +177,6 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     app.state.db = db
     app.state.broker = broker
     app.state.settings = settings
-    app.state.glossary = glossary
     app.state.doc_service = doc_service
     app.state.reader_service = reader_service
     app.state.model_manager = model_manager

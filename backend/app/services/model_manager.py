@@ -18,28 +18,67 @@ from typing import Any
 import httpx
 import psutil
 
-from ..config import AppPaths, PROJECT_ROOT
+from ..config import AppPaths, PROJECT_ROOT, supports_local_llama
 from ..db import Database
 from ..utils import AppError, utc_now
 from .protection import protect_text, restore_text
 from .providers import BaseModelProvider, ModelError, OpenAICompatibleLocalProvider, ensure_loopback_url, validate_remote_http_url
+from .nmt_service import (
+    CTranslate2NMTProvider,
+    NMT_FILES,
+    NMT_MARKER_NAME,
+    NMT_MODEL_ID,
+    NMT_PROVIDER,
+    NMT_REVISION,
+    NMT_SUBDIR,
+    NMT_TOTAL_BYTES,
+    nmt_download_urls,
+    nmt_model_dir,
+    nmt_model_installed,
+)
 from .settings_service import SettingsService
 from .translator import build_prompt_messages
+from .download_sources import hf_file_urls, github_release_urls
+
+PLAMO_MODEL_KEY = "plamo-3-translate-0.8b-q4"
+DEFAULT_MODEL_KEY = PLAMO_MODEL_KEY
 
 MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "plamo-3-translate-0.8b-q4": {
+        "key": "plamo-3-translate-0.8b-q4",
+        "name": "PLaMo 3 Translate 0.8B（llama 默认 · 极速多语）",
+        "short_name": "PLaMo 3 0.8B Q4_K_M",
+        "filename": "plamo-3-translate-0.8b-Q4_K_M.gguf",
+        "url": "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/437115d67f543bcf630eac1cdc0735f8cdee4b2e/plamo-3-translate-0.8b-Q4_K_M.gguf",
+        "urls": hf_file_urls(
+            "pfnet/plamo-3-translate-0.8b-GGUF",
+            "plamo-3-translate-0.8b-Q4_K_M.gguf",
+            "437115d67f543bcf630eac1cdc0735f8cdee4b2e",
+            ms_repo="pfnet/plamo-3-translate-0.8b-GGUF",
+        ),
+        "sha256": "70891ec70dc7ab4205745a38307867c2881b99239f20327927633abfe4bc9ec6",
+        "size_bytes": 573126848,
+        "min_ram_gb": 3,
+        "recommended_ram_gb": 6,
+        "recommended": True,
+        "profile": "plamo_pfml3",
+        "description": "llama 默认推荐。PFN PLaMo 3 Translate 0.8B 专用翻译模型（53 语种），仅 0.57GB 权重、内存约 0.8GB，速度远快于 1.8B 模型；已做学术英中零幻觉调优与字面量校验。",
+        "context_size": 2048,
+    },
     "hy-mt3-1.8b-q8": {
         "key": "hy-mt3-1.8b-q8",
         "name": "Hy-MT3 1.8B 高精度版（Q8_0）",
         "short_name": "Hy-MT3 1.8B Q8_0",
         "filename": "Hy-MT3-1.8B-Q8_0.gguf",
         "url": "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q8_0.gguf",
+        "urls": hf_file_urls("tencent/Hy-MT3-1.8B-GGUF", "Hy-MT3-1.8B-Q8_0.gguf", ms_repo="Tencent-Hunyuan/Hy-MT3-1.8B-GGUF"),
         "sha256": "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8",
         "size_bytes": 1908528448,
         "min_ram_gb": 6,
         "recommended_ram_gb": 8,
-        "recommended": True,
+        "recommended": False,
         "profile": "hy_mt3",
-        "description": "默认推荐。腾讯混元新一代专用翻译模型（102 语种），Q8_0 高精度量化；6GB 内存可运行，8GB 及以上更从容。",
+        "description": "高精度选择。腾讯混元新一代专用翻译模型（102 语种），Q8_0 高精度量化；6GB 内存可运行，8GB 及以上更从容。",
         "context_size": 4096,
     },
     "hy-mt3-1.8b-q4": {
@@ -48,13 +87,14 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         "short_name": "Hy-MT3 1.8B Q4_K_M",
         "filename": "Hy-MT3-1.8B-Q4_K_M.gguf",
         "url": "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf",
+        "urls": hf_file_urls("tencent/Hy-MT3-1.8B-GGUF", "Hy-MT3-1.8B-Q4_K_M.gguf", ms_repo="Tencent-Hunyuan/Hy-MT3-1.8B-GGUF"),
         "sha256": "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942",
         "size_bytes": 1348432160,
         "min_ram_gb": 6,
         "recommended_ram_gb": 6,
         "recommended": False,
         "profile": "hy_mt3",
-        "description": "同款专用模型的 4-bit 量化版（约 1.26 GiB）。解码生成更快、内存占用更低；6GB 内存或多应用运行时优先选择。",
+        "description": "同款 1.8B 模型的 4-bit 量化版（约 1.26 GiB）。解码生成更快、内存占用更低；6GB 内存或多应用运行时优先选择。",
         "context_size": 4096,
     },
 }
@@ -66,6 +106,7 @@ class _DownloadCancelled(Exception):
 LLAMA_RELEASE_TAG = "b13623"
 LLAMA_ARM64_ASSET = {
     "url": f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE_TAG}/llama-{LLAMA_RELEASE_TAG}-bin-macos-arm64.tar.gz",
+    "urls": github_release_urls(LLAMA_RELEASE_TAG, f"llama-{LLAMA_RELEASE_TAG}-bin-macos-arm64.tar.gz"),
     "sha256": "15f87d768eaaf6114cd68cbb83aa03b0162fa6d2397b4f597232538bb8c02529",
     "size_bytes": 17897200,
 }
@@ -111,6 +152,13 @@ class ModelManager:
         self._external_provider: OpenAICompatibleLocalProvider | None = None
         self._external_provider_key: tuple[str, str, str] | None = None
         self._last_ext_health: tuple[float, tuple[str, str, str], dict[str, Any]] = (0.0, ("", "", ""), {})
+        self._ct2_provider: CTranslate2NMTProvider | None = None
+        self._ct2_provider_key: tuple[str, int, int] | None = None
+        self._install_kind: str | None = None
+        self._llama_slots: int = 2
+        # Intel builds omit llama.cpp: never leave user stuck on llama_cpp / ollama provider at startup.
+        if not supports_local_llama() and self.settings.get_group("model").get("provider") in ("llama_cpp", "ollama"):
+            self.settings.save_model_field("provider", "ct2_nmt")
 
     def rebind_paths(self, new_paths: AppPaths) -> None:
         self.paths = new_paths
@@ -123,7 +171,12 @@ class ModelManager:
 
     def selected_model_spec(self) -> dict[str, Any]:
         key = self.settings.get_group("model")["model_key"]
-        return MODEL_CATALOG.get(key, MODEL_CATALOG["hy-mt3-1.8b-q8"])
+        return MODEL_CATALOG.get(key, MODEL_CATALOG[DEFAULT_MODEL_KEY])
+
+    def is_nmt_active(self) -> bool:
+        if self.provider_override is not None:
+            return getattr(self.provider_override, "kind", None) == "ct2_nmt"
+        return self.settings.get_group("model").get("provider") == NMT_PROVIDER
 
     def active_prompt_profile(self) -> str:
         cfg = self.settings.get_group("model")
@@ -134,6 +187,9 @@ class ModelManager:
             return "generic"
         spec = self.selected_model_spec()
         return str(spec.get("profile") or "generic")
+
+    def llama_parallelism(self) -> int:
+        return max(1, min(4, int(getattr(self, "_llama_slots", 2))))
 
     def _bundled_root(self) -> Path:
         return PROJECT_ROOT / ".data"
@@ -165,13 +221,13 @@ class ModelManager:
     def model_path_for_key(self, model_key: str | None = None) -> Path:
         """Primary download destination inside the active data directory."""
         key = model_key or self.settings.get_group("model")["model_key"]
-        spec = MODEL_CATALOG.get(key, MODEL_CATALOG["hy-mt3-1.8b-q8"])
+        spec = MODEL_CATALOG.get(key, MODEL_CATALOG[DEFAULT_MODEL_KEY])
         return self.paths.models_dir / spec["filename"]
 
     def resolve_existing_model_file(self, model_key: str | None = None) -> Path | None:
         """Find an existing complete-looking GGUF in primary or bundled cache (never re-downloads)."""
         key = model_key or self.settings.get_group("model")["model_key"]
-        spec = MODEL_CATALOG.get(key, MODEL_CATALOG["hy-mt3-1.8b-q8"])
+        spec = MODEL_CATALOG.get(key, MODEL_CATALOG[DEFAULT_MODEL_KEY])
         candidates = [
             self.model_path_for_key(key),
             self._bundled_root() / "models" / spec["filename"],
@@ -255,6 +311,8 @@ class ModelManager:
             provider_kind = "ollama"
         elif provider_cfg == "external_api":
             provider_kind = "external_api"
+        elif provider_cfg == "ct2_nmt":
+            provider_kind = "ct2_nmt"
         else:
             provider_kind = "llama_cpp"
 
@@ -287,16 +345,32 @@ class ModelManager:
                 "detail": eh.get("detail") or "",
             }
             if managed_running and not self._shutting_down:
-                # Safety invariant: local llama model must never stay running while external API is active.
+                # Safety invariant for external API mode: local llama model must never stay running while external API is active.
                 try:
                     asyncio.get_running_loop().create_task(self.stop_server(manual=False))
                 except RuntimeError:
                     pass
 
+        nmt_installed_now = nmt_model_installed(self.paths.models_dir)
+        nmt_info: dict[str, Any] | None = None
+        if provider_kind == "ct2_nmt":
+            # NMT runs in-process (CPU int8); llama process is never used by NMT and is released only via explicit user choice.
+            nmt_info = {
+                "installed": nmt_installed_now,
+                "dir": str(nmt_model_dir(self.paths.models_dir)),
+                "beam_size": int(cfg.get("nmt_beam_size") or 2),
+                "threads": int(cfg.get("nmt_threads") or 6),
+                "auto_download": bool(cfg.get("nmt_auto_download", True)),
+                "size_mb": round(NMT_TOTAL_BYTES / 1e6, 1),
+                "device": "cpu-int8",
+            }
+
         if self.state == "installing" or self.download["active"]:
             ui_state = "installing"
         elif provider_kind == "external_api":
             ui_state = "running" if (external_info and external_info["reachable"] and external_info["model_present"]) else "stopped"
+        elif provider_kind == "ct2_nmt":
+            ui_state = "running" if nmt_installed_now else "not_installed"
         elif self.state == "starting":
             ui_state = "starting"
         elif provider_kind == "ollama":
@@ -326,12 +400,16 @@ class ModelManager:
             entry["selected"] = item["key"] == cfg["model_key"]
             catalog.append(entry)
 
+        if not supports_local_llama() and provider_kind in ("llama_cpp", "ollama"):
+            ui_state = "unsupported"
+
         return {
             "state": ui_state,
+            "supports_llama": supports_local_llama(),
             "provider": provider_kind,
             "provider_setting": provider_cfg,
             "model_key": cfg["model_key"],
-            "model_name": (cfg.get("external_model") or spec["short_name"]) if provider_kind == "external_api" else spec["short_name"],
+            "model_name": "OPUS-MT en→zh (CT2 int8)" if provider_kind == "ct2_nmt" else ((cfg.get("external_model") or spec["short_name"]) if provider_kind == "external_api" else spec["short_name"]),
             "model_description": spec["description"],
             "min_ram_gb": spec["min_ram_gb"],
             "model_installed": model_installed,
@@ -339,13 +417,15 @@ class ModelManager:
             "custom_model_active": bool(cfg.get("custom_model_path")),
             "binary_installed": binary is not None,
             "binary_path": str(binary) if binary else "",
-            "server_running": (server_reachable if provider_kind == "external_api" else (server_reachable if provider_kind != "llama_cpp" else managed_running)),
-            "server_reachable": server_reachable if (check_external or provider_kind == "external_api") else (managed_running or provider_kind == "override"),
+            "server_running": (nmt_installed_now if provider_kind == "ct2_nmt" else (server_reachable if provider_kind == "external_api" else (server_reachable if provider_kind != "llama_cpp" else managed_running))),
+            "server_reachable": (nmt_installed_now if provider_kind == "ct2_nmt" else (server_reachable if (check_external or provider_kind == "external_api") else (managed_running or provider_kind == "override"))),
             "external_api": external_info,
+            "nmt": nmt_info,
+            "nmt_installed": nmt_installed_now,
             "owns_process": managed_running,
             "verified": verified or self.provider_override is not None,
             "verified_at": cfg.get("verified_at") or "",
-            "ready_for_translation": self._is_basic_ready(ui_state, model_installed, binary is not None, provider_kind, verified),
+            "ready_for_translation": (False if (not supports_local_llama() and provider_kind in ("llama_cpp", "ollama")) else self._is_basic_ready(ui_state, model_installed, binary is not None, provider_kind, verified)),
             "self_test": self.self_test_result,
             "last_error": self.last_error,
             "download": dict(self.download),
@@ -358,7 +438,7 @@ class ModelManager:
                 "disk_free_gb": round(free_disk.free / (1024**3), 1),
             },
             "catalog": catalog,
-            "ollama": await self.ollama_health() if provider_cfg == "ollama" or check_external else None,
+            "ollama": (await self.ollama_health()) if (provider_cfg == "ollama" or check_external) and supports_local_llama() else None,
         }
 
     @staticmethod
@@ -367,8 +447,8 @@ class ModelManager:
             return True
         if ui_state == "installing" or ui_state == "starting":
             return False
-        if provider_kind in ("ollama", "external_api"):
-            return True  # Checked live by health_check before inference.
+        if provider_kind in ("ollama", "external_api", "ct2_nmt"):
+            return True  # Checked live by health_check / ensure_available_for_worker before inference.
         return model_installed and binary_ok
 
     def _get_active_provider(self) -> BaseModelProvider | None:
@@ -413,10 +493,31 @@ class ModelManager:
                     except RuntimeError:
                         pass
             return self._provider
+        if cfg["provider"] == "ct2_nmt":
+            mdir = nmt_model_dir(self.paths.models_dir)
+            key = (str(mdir), int(cfg.get("nmt_beam_size") or 2), int(cfg.get("nmt_threads") or 6))
+            if self._ct2_provider is None or self._ct2_provider_key != key:
+                old_ct2 = self._ct2_provider
+                self._ct2_provider = CTranslate2NMTProvider(
+                    mdir,
+                    beam_size=key[1],
+                    threads=key[2],
+                    repetition_penalty=1.05,
+                    batch_max_size=32,
+                )
+                self._ct2_provider_key = key
+                if old_ct2 is not None:
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(old_ct2.close())
+                    except RuntimeError:
+                        pass
+            return self._ct2_provider
         if self.base_url is None:
             return None
         if not isinstance(self._provider, OpenAICompatibleLocalProvider) or self._provider.base_url != self.base_url:
             self._provider = OpenAICompatibleLocalProvider(self.base_url, model="local-model", api_key=self._api_key)
+        self._provider.model_profile = self.active_prompt_profile()
         return self._provider
 
     async def ensure_available_for_worker(self) -> tuple[bool, str]:
@@ -431,6 +532,25 @@ class ModelManager:
                 return False, exc.message
             except Exception as exc:
                 return False, str(exc)
+
+        if cfg["provider"] == "ct2_nmt":
+            # NMT runs in-process on CPU and never invokes llama-server (process lifecycle handled by explicit user release dialog).
+            if not nmt_model_installed(self.paths.models_dir):
+                if not cfg.get("nmt_auto_download", True):
+                    return False, "本地机翻模型（OPUS-MT 约 80MB）尚未下载，请在「设置 → 本地机翻」点击下载。"
+                ok_dl, msg_dl = await self.ensure_nmt_installed()
+                if not ok_dl:
+                    return False, msg_dl
+            p = self._get_active_provider()
+            if p is None:
+                return False, "本地机翻引擎初始化失败。"
+            h = await p.health_check()
+            if h.get("reachable"):
+                return True, ""
+            return False, h.get("detail") or "本地机翻模型不可用。"
+
+        if not supports_local_llama():
+            return False, "当前为 Intel 精简版，请使用「本地机翻」或「第三方接口」翻译。"
 
         if cfg["provider"] == "ollama":
             oh = await self.ollama_health(force=True)
@@ -495,9 +615,202 @@ class ModelManager:
 
     # ---------- Downloads & installation ----------
 
+    def start_nmt_install(self, auto_stop_llama: bool = True) -> dict[str, Any]:
+        if self.install_task is not None and not self.install_task.done():
+            if self._install_kind == "ct2_nmt":
+                return {"started": True, "already_running": True}
+            raise AppError(409, "其他模型正在安装中，请稍后再试。", "MODEL_INSTALL_IN_PROGRESS")
+        self._cancel_event = asyncio.Event()
+        self.last_error = None
+        self._install_kind = "ct2_nmt"
+        self.install_task = asyncio.create_task(self._install_nmt_pipeline(self._cancel_event, stop_llama=auto_stop_llama))
+        return {"started": True}
+
+    def cancel_nmt_install(self) -> bool:
+        if self._install_kind != "ct2_nmt":
+            return False
+        return self.cancel_install()
+
+    async def ensure_nmt_installed(self) -> tuple[bool, str]:
+        """Ensure OPUS-MT CT2 weights are installed (used by worker auto-download). Deduplicates concurrent calls."""
+        if nmt_model_installed(self.paths.models_dir):
+            return True, ""
+        task = self.install_task
+        if task is not None and not task.done():
+            if self._install_kind != "ct2_nmt":
+                return False, "正在安装本地大模型，请完成后再使用本地机翻。"
+        else:
+            self._cancel_event = asyncio.Event()
+            self.last_error = None
+            self._install_kind = "ct2_nmt"
+            task = asyncio.create_task(self._install_nmt_pipeline(self._cancel_event, stop_llama=False))
+            self.install_task = task
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            return False, "本地机翻模型下载已取消。"
+        except Exception as exc:
+            return False, f"本地机翻模型下载失败：{str(exc)[:160]}"
+        ok = nmt_model_installed(self.paths.models_dir)
+        return ok, ("" if ok else (self.last_error or "本地机翻模型下载未完成。"))
+
+    async def _install_nmt_pipeline(self, cancel: asyncio.Event, stop_llama: bool = True) -> None:
+        """Download the small (~80MB) OPUS-MT CT2 int8 model set with SHA-256 checks and atomic directory swap.
+
+        stop_llama=False honours an explicit user "keep running" choice (or worker auto-download) and
+        never kills an existing local llama process.
+        """
+        target_dir = nmt_model_dir(self.paths.models_dir)
+        staging_dir = target_dir.parent / f".{target_dir.name}.staging"
+        self.state = "installing"
+        self.last_error = None
+        self.download.update({
+            "active": True,
+            "phase": "model",
+            "percent": 0.0,
+            "downloaded_bytes": 0,
+            "total_bytes": NMT_TOTAL_BYTES,
+            "speed_bps": 0.0,
+            "filename": f"OPUS-MT 本地机翻模型（{round(NMT_TOTAL_BYTES / 1e6)} MB）",
+            "cancellable": True,
+        })
+        self._emit("model.progress", dict(self.download))
+        try:
+            # Using NMT releases resident local llama only when caller did not choose keep-running.
+            if stop_llama and self._process is not None and self._process.poll() is None:
+                async with self._op_lock:
+                    await self._stop_server_locked()
+
+            if cancel.is_set():
+                raise _DownloadCancelled()
+            await asyncio.to_thread(staging_dir.mkdir, parents=True, exist_ok=True)
+
+            done_before = 0
+            for idx, f in enumerate(NMT_FILES):
+                if cancel.is_set():
+                    raise _DownloadCancelled()
+                name = str(f["name"])
+                size = int(f["size"])
+                sha = str(f["sha256"])
+                dst = staging_dir / name
+                part = staging_dir / f"{name}.part"
+                hi_pct = (done_before + size) / NMT_TOTAL_BYTES * 96.0
+                lo_pct = done_before / NMT_TOTAL_BYTES * 96.0
+
+                already_ok = False
+                if dst.is_file() and dst.stat().st_size == size:
+                    if await self._sha256_file(dst) == sha:
+                        already_ok = True
+                    else:
+                        dst.unlink(missing_ok=True)
+                if already_ok:
+                    done_before += size
+                    self.download.update({"percent": round(hi_pct, 1), "downloaded_bytes": done_before, "total_bytes": NMT_TOTAL_BYTES, "filename": f"{name}（已存在，已校验）"})
+                    self._emit("model.progress", dict(self.download))
+                    continue
+
+                url, mirrors = nmt_download_urls(name)
+                self.download.update({"filename": f"{name}（{idx + 1}/{len(NMT_FILES)}）", "phase": "model", "speed_bps": 0.0})
+                self._emit("model.progress", dict(self.download))
+                await self._stream_download(
+                    url,
+                    part,
+                    size,
+                    sha,
+                    cancel,
+                    fallback_urls=mirrors,
+                    progress_window=(lo_pct, hi_pct),
+                    bytes_offset=done_before,
+                    overall_total_bytes=NMT_TOTAL_BYTES,
+                    label=f"{name}（{idx + 1}/{len(NMT_FILES)}）",
+                )
+                os.replace(part, dst)
+                done_before += size
+
+            if cancel.is_set():
+                raise _DownloadCancelled()
+            import json as _json
+
+            marker_path = staging_dir / NMT_MARKER_NAME
+            await asyncio.to_thread(
+                marker_path.write_text,
+                _json.dumps({"revision": NMT_REVISION, "model_id": NMT_MODEL_ID}, ensure_ascii=False),
+                "utf-8",
+            )
+
+            def _swap() -> None:
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+                os.replace(staging_dir, target_dir)
+
+            await asyncio.to_thread(_swap)
+
+            # Reset cached CT2 provider so it loads from the freshly installed directory.
+            if self._ct2_provider is not None:
+                await self._ct2_provider.close()
+            self._ct2_provider = None
+            self._ct2_provider_key = None
+
+            self.download.update({
+                "phase": "self_test",
+                "percent": 97.5,
+                "active": True,
+                "speed_bps": 0.0,
+                "filename": "正在加载 OPUS-MT 模型并执行翻译自检…",
+            })
+            self._emit("model.progress", dict(self.download))
+            self._emit("model.status", await self.get_status())
+
+            # Ensure health/self-test runs against NMT provider even when invoked manually.
+            self.settings.save_model_field("provider", NMT_PROVIDER)
+            test = await self.run_self_test()
+            if cancel.is_set():
+                raise _DownloadCancelled()
+            if not test.get("ok"):
+                raise ModelError("bad_response", test.get("message") or "本地机翻模型自检未通过。")
+
+            self.download.update({"active": False, "percent": 100.0, "phase": "done", "cancellable": True, "speed_bps": 0.0})
+            self.state = "running"
+            self.last_error = None
+            self._emit("model.progress", dict(self.download))
+            self._emit("model.installed", {"model_key": NMT_MODEL_ID, "kind": "ct2_nmt", "self_test": test})
+            self._emit("model.status", await self.get_status())
+            if self.on_ready is not None:
+                await self.on_ready()
+        except _DownloadCancelled:
+            self.download.update({"active": False, "phase": "cancelled", "cancellable": True, "speed_bps": 0.0})
+            self.state = "running" if nmt_model_installed(self.paths.models_dir) else "not_installed"
+            self.last_error = None
+            self._emit("model.progress", dict(self.download))
+            self._emit("model.status", await self.get_status())
+        except asyncio.CancelledError:
+            self.download.update({"active": False, "phase": "cancelled", "cancellable": True, "speed_bps": 0.0})
+            self.state = "running" if nmt_model_installed(self.paths.models_dir) else "not_installed"
+            self._emit("model.progress", dict(self.download))
+            self._emit("model.status", await self.get_status())
+            raise
+        except ModelError as exc:
+            cancelled = cancel.is_set() or self._cancel_event is not None and self._cancel_event.is_set()
+            self.download.update({"active": False, "phase": "cancelled" if cancelled else "error", "cancellable": True, "speed_bps": 0.0})
+            self.state = "running" if nmt_model_installed(self.paths.models_dir) else ("not_installed" if cancelled else "error")
+            self.last_error = None if cancelled else exc.message
+            if not cancelled:
+                self._emit("model.error", {"message": exc.message})
+            self._emit("model.progress", dict(self.download))
+            self._emit("model.status", await self.get_status())
+        except Exception as exc:
+            self.state = "error"
+            self.last_error = f"本地机翻模型安装失败：{str(exc)[:200]}"
+            self.download.update({"active": False, "phase": "error", "cancellable": True, "speed_bps": 0.0})
+            self._emit("model.error", {"message": self.last_error})
+            self._emit("model.status", await self.get_status())
+
     def start_install(self, model_key: str | None = None, install_runtime_only: bool = False) -> dict[str, Any]:
+        if not supports_local_llama():
+            raise AppError(400, "当前为 Intel 精简版，仅支持本地机翻或第三方接口翻译。", "LLAMA_NOT_SUPPORTED")
         if self.install_task is not None and not self.install_task.done():
             raise AppError(409, "模型正在安装中，请勿重复提交。", "MODEL_INSTALL_IN_PROGRESS")
+        self._install_kind = "llama"
         if model_key and model_key not in MODEL_CATALOG:
             raise AppError(400, "不支持的模型选项。", "INVALID_MODEL_KEY")
         self._cancel_event = asyncio.Event()
@@ -669,7 +982,10 @@ class ModelManager:
                 "cancellable": True,
             }
         )
-        await self._stream_download(asset["url"], part_file, required, asset["sha256"], cancel)
+        u_list = list(asset.get("urls") or [asset["url"]])
+        if asset.get("url") and asset["url"] not in u_list:
+            u_list = [asset["url"]]
+        await self._stream_download(u_list[0], part_file, required, asset["sha256"], cancel, fallback_urls=u_list[1:])
         if cancel.is_set():
             raise _DownloadCancelled()
 
@@ -760,7 +1076,10 @@ class ModelManager:
                 f"磁盘空间不足：下载该模型还需约 {round(remaining / 1024**3, 2)} GB 可用空间，请清理磁盘后重试。",
             )
         self.download.update({"filename": spec["short_name"], "phase": "model", "speed_bps": 0.0})
-        await self._stream_download(spec["url"], part, required, spec["sha256"], cancel)
+        u_list = list(spec.get("urls") or [spec["url"]])
+        if spec.get("url") and spec["url"] not in u_list:
+            u_list = [spec["url"]]
+        await self._stream_download(u_list[0], part, required, spec["sha256"], cancel, fallback_urls=u_list[1:])
         if cancel.is_set():
             raise _DownloadCancelled()
         os.replace(part, target)
@@ -772,94 +1091,125 @@ class ModelManager:
         expected_size: int,
         expected_sha256: str,
         cancel: asyncio.Event,
+        *,
+        fallback_urls: list[str] | None = None,
+        progress_window: tuple[float, float] | None = None,
+        bytes_offset: int = 0,
+        overall_total_bytes: int | None = None,
+        label: str | None = None,
     ) -> None:
         part_file.parent.mkdir(parents=True, exist_ok=True)
-        timeout = httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=20.0)
+        urls_to_try = [url] + [u for u in (fallback_urls or []) if u != url]
+        multi_mirror = len(urls_to_try) > 1
+        # Multi-mirror mode uses faster failover so a stalled mirror never blocks domestic->official fallback long.
+        timeout = httpx.Timeout(connect=12.0, read=45.0, write=30.0, pool=20.0) if multi_mirror else httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=20.0)
+        attempts_per_url = 2 if multi_mirror else 3
+        last_err: ModelError | None = None
+        download_completed = False
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            for attempt in range(3):
-                if cancel.is_set():
-                    raise _DownloadCancelled()
-                existing = part_file.stat().st_size if part_file.exists() else 0
-                headers = {"Range": f"bytes={existing}-"} if existing > 0 else {}
-                try:
-                    async with client.stream("GET", url, headers=headers) as resp:
-                        if resp.status_code == 416 and existing == expected_size:
-                            break  # Already complete; verify hash below.
-                        if existing > 0 and resp.status_code == 200:
-                            # Server ignored range; restart from zero.
-                            existing = 0
-                        elif resp.status_code not in (200, 206):
+            for url_idx, current_url in enumerate(urls_to_try):
+                for attempt in range(attempts_per_url):
+                    if cancel.is_set():
+                        raise _DownloadCancelled()
+                    existing = part_file.stat().st_size if part_file.exists() else 0
+                    headers = {"Range": f"bytes={existing}-"} if existing > 0 else {}
+                    try:
+                        async with client.stream("GET", current_url, headers=headers) as resp:
+                            if resp.status_code == 416 and existing == expected_size:
+                                download_completed = True
+                                break  # Already complete; verify hash below.
+                            if existing > 0 and resp.status_code == 200:
+                                # Server ignored range; restart from zero.
+                                existing = 0
+                            elif resp.status_code not in (200, 206):
+                                raise ModelError(
+                                    "offline",
+                                    f"下载模型文件失败（HTTP {resp.status_code}）。请检查网络连接后重试。",
+                                )
+
+                            mode = "ab" if existing > 0 and resp.status_code == 206 else "wb"
+                            base = existing if mode == "ab" else 0
+                            downloaded = base
+                            last_speed_bytes = downloaded
+                            last_speed_time = time.monotonic()
+
+                            with open(part_file, mode) as f:
+                                async for chunk in resp.aiter_bytes(chunk_size=32 * 1024):
+                                    if cancel.is_set():
+                                        f.flush()
+                                        os.fsync(f.fileno())
+                                        raise _DownloadCancelled()
+                                    f.write(chunk)
+                                    downloaded += len(chunk)
+                                    now = time.monotonic()
+                                    if now - self._last_progress_emit >= 0.5:
+                                        dt = max(0.001, now - last_speed_time)
+                                        speed = (downloaded - last_speed_bytes) / dt
+                                        if progress_window is not None:
+                                            lo_p, hi_p = progress_window
+                                            pct = min(hi_p, lo_p + (downloaded / max(1, expected_size)) * (hi_p - lo_p))
+                                        else:
+                                            pct = min(98.0, (downloaded / max(1, expected_size)) * 97.0)
+                                        self.download.update(
+                                            {
+                                                "downloaded_bytes": (bytes_offset + downloaded) if progress_window is not None else downloaded,
+                                                "total_bytes": overall_total_bytes if (progress_window is not None and overall_total_bytes) else expected_size,
+                                                "speed_bps": round(max(0.0, speed), 1),
+                                                "percent": round(pct, 1),
+                                                "phase": "model" if (progress_window is not None or expected_size > 100_000_000) else "runtime",
+                                                "active": True,
+                                                **({"filename": label} if label else {}),
+                                            }
+                                        )
+                                        self._emit("model.progress", dict(self.download))
+                                        self._last_progress_emit = now
+                                        last_speed_bytes = downloaded
+                                        last_speed_time = now
+                                f.flush()
+                                os.fsync(f.fileno())
+
+                        actual = part_file.stat().st_size
+                        if actual != expected_size:
                             raise ModelError(
                                 "offline",
-                                f"下载模型文件失败（HTTP {resp.status_code}）。请检查网络连接后重试。",
+                                f"下载不完整（已下载 {actual} 字节，预期 {expected_size}），正在断点续传。",
                             )
-
-                        mode = "ab" if existing > 0 and resp.status_code == 206 else "wb"
-                        base = existing if mode == "ab" else 0
-                        downloaded = base
-                        started_at = time.monotonic()
-                        last_speed_bytes = downloaded
-                        last_speed_time = started_at
-
-                        with open(part_file, mode + ("" if "b" in mode else "")) as f:
-                            async for chunk in resp.aiter_bytes(chunk_size=32 * 1024):
-                                if cancel.is_set():
-                                    f.flush()
-                                    os.fsync(f.fileno())
-                                    raise _DownloadCancelled()
-                                f.write(chunk)
-                                downloaded += len(chunk)
-                                now = time.monotonic()
-                                if now - self._last_progress_emit >= 0.5:
-                                    dt = max(0.001, now - last_speed_time)
-                                    speed = (downloaded - last_speed_bytes) / dt
-                                    pct = min(98.0, (downloaded / max(1, expected_size)) * 97.0)
-                                    self.download.update(
-                                        {
-                                            "downloaded_bytes": downloaded,
-                                            "total_bytes": expected_size,
-                                            "speed_bps": round(max(0.0, speed), 1),
-                                            "percent": round(pct, 1),
-                                            "phase": "model" if expected_size > 100_000_000 else "runtime",
-                                            "active": True,
-                                        }
-                                    )
-                                    self._emit("model.progress", dict(self.download))
-                                    self._last_progress_emit = now
-                                    last_speed_bytes = downloaded
-                                    last_speed_time = now
-                            f.flush()
-                            os.fsync(f.fileno())
-
-                    actual = part_file.stat().st_size
-                    if actual != expected_size:
-                        raise ModelError(
-                            "offline",
-                            f"下载不完整（已下载 {actual} 字节，预期 {expected_size}），正在断点续传。",
-                        )
+                        # Verify SHA-256 per mirror so a corrupt mirror file falls through to the next mirror.
+                        verify_pct = (progress_window[1] if progress_window is not None else max(min(self.download["percent"], 98.0), 96.0))
+                        self.download.update({"phase": "verify", "active": True, "cancellable": True, "speed_bps": 0.0, "percent": round(verify_pct, 1), **({"filename": label} if label else {})})
+                        self._emit("model.progress", dict(self.download))
+                        digest = await self._sha256_file(part_file)
+                        if digest != expected_sha256:
+                            part_file.unlink(missing_ok=True)
+                            download_completed = False
+                            last_err = ModelError(
+                                "bad_response",
+                                "模型文件 SHA-256 校验不匹配，文件可能已损坏。已自动删除损坏文件，请重新下载。",
+                            )
+                            break  # Move to next mirror URL immediately (never resume onto corrupt bytes).
+                        download_completed = True
+                        break
+                    except ModelError as exc:
+                        if exc.kind == "bad_response":
+                            last_err = exc
+                            part_file.unlink(missing_ok=True)
+                            break
+                        last_err = exc
+                        if attempt == attempts_per_url - 1:
+                            break  # Try next fallback URL if available.
+                        await asyncio.sleep(2 + attempt * 2)
+                    except (httpx.HTTPError, OSError) as exc:
+                        last_err = ModelError("offline", f"网络下载中断：{str(exc)[:120]}。可点击重试从断点继续。")
+                        if attempt == attempts_per_url - 1:
+                            break
+                        await asyncio.sleep(2 + attempt * 2)
+                if download_completed:
                     break
-                except ModelError as exc:
-                    if exc.kind == "offline" and "正在断点续传" not in exc.message and attempt == 2:
-                        raise
-                    if attempt == 2:
-                        raise
-                    await asyncio.sleep(2 + attempt * 2)
-                except (httpx.HTTPError, OSError) as exc:
-                    if attempt == 2:
-                        raise ModelError("offline", f"网络下载中断：{str(exc)[:120]}。可点击重试从断点继续。") from exc
-                    await asyncio.sleep(2 + attempt * 2)
+            if not download_completed:
+                raise last_err or ModelError("offline", "模型文件下载失败，请检查网络后重试。")
 
         if cancel.is_set():
             raise _DownloadCancelled()
-        self.download.update({"phase": "verify", "active": True, "cancellable": True, "speed_bps": 0.0, "percent": max(min(self.download["percent"], 98.0), 96.0)})
-        self._emit("model.progress", dict(self.download))
-        digest = await self._sha256_file(part_file)
-        if digest != expected_sha256:
-            part_file.unlink(missing_ok=True)
-            raise ModelError(
-                "bad_response",
-                "模型文件 SHA-256 校验不匹配，文件可能已损坏。已自动删除损坏文件，请重新下载。",
-            )
 
     @staticmethod
     async def _sha256_file(path: Path) -> str:
@@ -886,16 +1236,24 @@ class ModelManager:
     async def start_server(self) -> dict[str, Any]:
         self.user_stopped_manually = False
         cfg = self.settings.get_group("model")
+        if cfg["provider"] == "ct2_nmt":
+            ok, msg = await self.ensure_available_for_worker()
+            if not ok:
+                raise ModelError("offline", msg)
+            return await self.get_status()
         if cfg["provider"] == "external_api":
             ok, msg = await self.ensure_available_for_worker()
             if not ok:
                 raise ModelError("offline", msg)
             return await self.get_status(check_external=True)
-        if cfg["provider"] == "ollama":
+        if cfg["provider"] == "ollama" and supports_local_llama():
             ok, msg = await self.ensure_available_for_worker()
             if not ok:
                 raise ModelError("offline", msg)
             return await self.get_status()
+
+        if not supports_local_llama():
+            raise ModelError("config", "当前为 Intel 精简版，仅支持本地机翻或第三方接口翻译。")
 
         async with self._op_lock:
             return await self._start_server_locked()
@@ -904,6 +1262,10 @@ class ModelManager:
         """Start llama-server. Caller MUST hold self._op_lock (internal method, never re-acquires it)."""
         if self.settings.get_group("model").get("provider") == "external_api":
             raise ModelError("config", "当前使用第三方 API 翻译，本地 llama 翻译模型保持停止状态。")
+        if self.settings.get_group("model").get("provider") == "ct2_nmt":
+            raise ModelError("config", "当前使用 CTranslate2 本地机翻，本地 llama 翻译模型保持停止状态。")
+        if not supports_local_llama():
+            raise ModelError("config", "当前为 Intel 精简版，仅支持本地机翻或第三方接口翻译。")
         self.user_stopped_manually = False
         binary = self.find_binary()
         model_path = self.active_model_path()
@@ -945,6 +1307,14 @@ class ModelManager:
         port = self._free_port()
         ctx_size = int(cfg.get("context_size") or spec["context_size"])
         ctx_size = max(1024, min(int(ctx_size), 8192))
+        # On >=12GB RAM devices with max_concurrency=2 run 2 KV slots with full per-slot context.
+        is_plamo = spec.get("profile") == "plamo_pfml3"
+        if is_plamo:
+            # PLaMo is tiny (0.8B, ~0.8GB RSS, tiny KV with 1 KV head): 4 KV slots enable 4-way concurrent sentence decoding.
+            slots = 4 if (vm.total / (1024 ** 3)) >= 12 else 2
+        else:
+            slots = 2 if (int(cfg.get("max_concurrency") or 1) >= 2 and (vm.total / (1024 ** 3)) >= 12) else 1
+        self._llama_slots = slots
         threads = int(cfg.get("threads") or 8)
         log_path = self.paths.logs_dir / "llama-server.log"
         try:
@@ -962,8 +1332,8 @@ class ModelManager:
             "-m", str(model_path),
             "--host", "127.0.0.1",
             "--port", str(port),
-            "-c", str(ctx_size),
-            "-np", "1",
+            "-c", str(ctx_size * slots),
+            "-np", str(slots),
             "-b", "512",
             "-ub", "256",
             "-t", str(threads),
@@ -976,6 +1346,8 @@ class ModelManager:
         ]
         if platform.machine() in ("arm64", "aarch64"):
             cmd += ["-ngl", "99"]
+        if spec.get("profile") == "plamo_pfml3":
+            cmd += ["--no-prefill-assistant"]
 
         env = dict(os.environ)
         env["OMP_NUM_THREADS"] = str(threads)
@@ -1101,6 +1473,8 @@ class ModelManager:
             return status
 
     async def restart_after_crash(self) -> tuple[bool, str]:
+        if self.settings.get_group("model").get("provider") != "llama_cpp":
+            return False, "当前提供方不是内置 llama.cpp，跳过 llama-server 重启。"
         try:
             async with self._op_lock:
                 await self._stop_server_locked()
@@ -1138,6 +1512,9 @@ class ModelManager:
         if self._external_provider is not None:
             await self._external_provider.close()
             self._external_provider = None
+        if self._ct2_provider is not None:
+            await self._ct2_provider.close()
+            self._ct2_provider = None
         if self.provider_override is not None:
             await self.provider_override.close()
 
@@ -1199,6 +1576,8 @@ class ModelManager:
         return cached_key == hkey and (now - ts) < 5.0 and bool(self._last_ext_health[2])
 
     def start_switch_model(self, model_key: str) -> dict[str, Any]:
+        if not supports_local_llama():
+            raise AppError(400, "当前为 Intel 精简版，仅支持本地机翻或第三方接口翻译。", "LLAMA_NOT_SUPPORTED")
         if model_key not in MODEL_CATALOG:
             raise AppError(400, "不支持的模型选项。", "INVALID_MODEL_KEY")
         if self.install_task is not None and not self.install_task.done():
@@ -1220,7 +1599,10 @@ class ModelManager:
             self.settings.save_model_field("custom_model_path", "")
             self.settings.save_model_field("provider", "llama_cpp")
             self.settings.save_model_field("context_size", spec.get("context_size", 4096))
-            await self.stop_server(manual=False)
+            # Internal pipeline must use _stop_server_locked directly: public stop_server() cancels self.install_task
+            # (which is THIS running task), causing _switch_pipeline to self-cancel and end in 'stopped'.
+            async with self._op_lock:
+                await self._stop_server_locked()
             await self.start_server()
             test = await self.run_self_test()
             if not test.get("ok"):
@@ -1272,7 +1654,7 @@ class ModelManager:
             if self.provider_override is not None:
                 provider = self.provider_override
             else:
-                if self.settings.get_group("model")["provider"] in ("ollama", "external_api"):
+                if self.settings.get_group("model")["provider"] in ("ollama", "external_api", "ct2_nmt"):
                     ok, msg = await self.ensure_available_for_worker()
                     if not ok:
                         return {"ok": False, "message": msg}

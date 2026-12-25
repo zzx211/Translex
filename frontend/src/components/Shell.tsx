@@ -27,6 +27,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
     summary,
     refreshSummary,
     modelStatus,
+    settings,
+    appInfo,
     sseConnected,
     maintenanceReason,
     uploadItems,
@@ -204,6 +206,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
     providerDetail = providerOk
       ? `第三方 API 已连接（${modelStatus.external_api?.model || modelStatus.model_name}）`
       : `第三方 API 未连接${modelStatus.external_api?.detail ? `：${modelStatus.external_api.detail}` : ""}`;
+  } else if (modelStatus.provider === "ct2_nmt") {
+    providerOk = Boolean(modelStatus.nmt_installed || modelStatus.nmt?.installed || modelStatus.state === "running");
+    providerDetail = providerOk ? "CTranslate2 + OPUS-MT 本地机翻已就绪" : "本地机翻模型未下载（首次翻译将自动下载）";
   } else if (modelStatus.provider === "ollama") {
     providerOk = Boolean(modelStatus.server_reachable);
     providerDetail = providerOk ? "Ollama 服务正常" : "Ollama 服务未连接";
@@ -344,7 +349,13 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </Link>
           <button
             type="button"
-            onClick={() => { setTipPos(null); navigate("/settings?tab=model"); }}
+            onClick={() => {
+              setTipPos(null);
+              const p = (modelStatus?.provider || (settings as any)?.model?.provider || "ct2_nmt") as string;
+              const supportsLlama = (appInfo as any)?.supports_llama ?? true;
+              const target = p === "external_api" ? "external" : p === "llama_cpp" && supportsLlama ? "llm" : "nmt";
+              navigate(`/settings?tab=${target}`);
+            }}
             onMouseEnter={openStatusTip}
             onMouseLeave={() => setTipPos(null)}
             onFocus={openStatusTip}

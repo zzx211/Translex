@@ -16,7 +16,6 @@ from .document_service import (
     recompute_document_stats,
     serialize_document,
 )
-from .glossary import GlossaryService
 from .model_manager import ModelManager
 from .pdf_parser import parse_pdf
 from .providers import ModelError
@@ -28,6 +27,16 @@ from .translator import BatchItem, TranslationEngine
 AUTO_PAUSE_REASONS = ("model_unavailable", "model_offline", "low_memory")
 
 
+def _doc_progress_brief(row: dict[str, Any], task_status: str | None = None) -> dict[str, Any]:
+    """Compact canonical document progress patch for SSE page.updated payloads (no heavy toc fields)."""
+    s = serialize_document(dict(row))
+    keys = ("status", "progress", "sentence_coverage", "translated_sentences", "total_sentences", "completed_pages", "page_count")
+    out = {k: s.get(k) for k in keys if k in s}
+    if task_status is not None:
+        out["task_status"] = task_status
+    return out
+
+
 class BackgroundWorker:
     def __init__(
         self,
@@ -36,7 +45,6 @@ class BackgroundWorker:
         config: AppConfig,
         settings: SettingsService,
         model_manager: ModelManager,
-        glossary: GlossaryService,
         reader_service: ReaderService,
         doc_service: DocumentService,
         broker=None,
@@ -46,7 +54,6 @@ class BackgroundWorker:
         self.config = config
         self.settings = settings
         self.model_manager = model_manager
-        self.glossary = glossary
         self.reader_service = reader_service
         self.doc_service = doc_service
         self.broker = broker
@@ -699,17 +706,6 @@ class BackgroundWorker:
 
             outcome = await self._process_page(task_id, doc_id, next_page)
             pages_processed += 1
-            if (
-                self.settings.get_group("translation").get("auto_extract_terms", True)
-                and pages_processed % 3 == 0
-            ):
-                try:
-                    created = await asyncio.to_thread(self.glossary.auto_extract_from_translations, doc_id)
-                    if created:
-                        self._emit("glossary.changed", {"document_id": doc_id, "created": created})
-                except Exception:
-                    pass
-
         # Paused / maintenance / stop / deleted -> release in-flight states cleanly.
         with self.db.connect(write=True) as conn:
             self._release_inflight_conn(conn, doc_id)
@@ -745,8 +741,11 @@ class BackgroundWorker:
 
         cfg_model = self.settings.get_group("model")
         cfg_tr = self.settings.get_group("translation")
-        max_batch_sent = int(cfg_model.get("batch_sentences", 5))
-        max_batch_chars = int(cfg_model.get("batch_max_chars", 1000))
+        is_nmt = self.model_manager.is_nmt_active()
+        # NMT batches go straight into CTranslate2 (no LLM JSON prompt), so larger task chunks are faster
+        # and still saved per-sentence with CAS and live progress updates after each chunk.
+        max_batch_sent = max(int(cfg_model.get("batch_sentences", 5)), 24) if is_nmt else int(cfg_model.get("batch_sentences", 5))
+        max_batch_chars = max(int(cfg_model.get("batch_max_chars", 1000)), 4000) if is_nmt else int(cfg_model.get("batch_max_chars", 1000))
 
         rows = self.db.query_all(
             "SELECT sentence_id, source_text, kind, is_manually_edited FROM sentences "
@@ -795,12 +794,9 @@ class BackgroundWorker:
             batches.append(current)
 
         context_before, context_after, section_title = self._page_context(doc_id, page_number)
-        terms = self.glossary.get_prompt_terms(doc_id, limit=30)
-        confirmed_terms = [t for t in terms if t["confirmed"] == 1]
-        suggested_terms = [t for t in terms if t["confirmed"] == 0]
         style = cfg_tr.get("style", "academic")
 
-        for batch in batches:
+        async def _translate_one_batch(batch: list[dict[str, Any]]) -> str:
             if self._should_abort_task(task_id, doc_id):
                 return "paused"
 
@@ -841,14 +837,12 @@ class BackgroundWorker:
                         context_before=context_before,
                         context_after=context_after,
                         section_title=section_title,
-                        confirmed_terms=confirmed_terms,
-                        suggested_terms=suggested_terms,
                         style=style,
-                        provider_settings=cfg_model,
+                        provider_settings={**cfg_model, "plamo_parallelism": self.model_manager.llama_parallelism()},
                     )
                     break
                 except ModelError as exc:
-                    if exc.kind in ("offline", "crash") and restart_attempts < 3:
+                    if exc.kind in ("offline", "crash") and restart_attempts < 3 and not is_nmt:
                         restart_attempts += 1
                         self._model_check_cache = (0.0, False, "")
                         self._emit(
@@ -879,18 +873,9 @@ class BackgroundWorker:
             # frozen during long pages with retries; push live updates to reader and library via SSE.
             now_b = utc_now()
             with self.db.connect(write=True) as conn:
-                conn.execute(
-                    "UPDATE pages SET completed_sentences=(SELECT COUNT(*) FROM sentences s WHERE s.page_id=? "
-                    "AND s.translation_status IN ('completed','preserved') AND s.final_translation IS NOT NULL), "
-                    "updated_at=? WHERE page_id=? AND status='translating'",
-                    (page_id, now_b, page_id),
-                )
-                conn.execute(
-                    "UPDATE documents SET translated_sentences=(SELECT COUNT(*) FROM sentences WHERE document_id=? "
-                    "AND translation_status IN ('completed','preserved') AND final_translation IS NOT NULL), "
-                    "updated_at=? WHERE id=?",
-                    (doc_id, now_b, doc_id),
-                )
+                # Recompute document counters/status atomically so SSE payload carries exact canonical numbers
+                # (zero extra HTTP polling needed on clients for real-time progress bars).
+                stats_row = recompute_document_stats(conn, doc_id)
                 conn.execute(
                     "UPDATE translation_tasks SET heartbeat_at=?, updated_at=? WHERE id=?",
                     (now_b, now_b, task_id),
@@ -899,6 +884,7 @@ class BackgroundWorker:
                     "SELECT completed_sentences, sentence_count, status FROM pages WHERE page_id=?",
                     (page_id,),
                 ).fetchone()
+            doc_brief = _doc_progress_brief(stats_row, task_status="running")
             self._emit(
                 "page.updated",
                 {
@@ -909,8 +895,40 @@ class BackgroundWorker:
                     "completed_sentences": int(pg_stat["completed_sentences"] or 0) if pg_stat else 0,
                     "sentence_count": int(pg_stat["sentence_count"] or 0) if pg_stat else 0,
                     "partial_batch": True,
+                    "doc": doc_brief,
                 },
             )
+            return "ok"
+
+        # Bounded concurrency (2 in-flight batches max) on >=12GB machines with non-overlapping sentence IDs.
+        # Each batch saves via per-sentence CAS and recomputes counters atomically in SQL.
+        total_ram_gb = psutil.virtual_memory().total / (1024 ** 3)
+        max_conc = int(cfg_model.get("max_concurrency") or 1)
+        if total_ram_gb < 12 or is_nmt:
+            # NMT engine already parallelizes inside CTranslate2 (inter_threads=2); avoid oversubscribing CPU.
+            max_conc = 1
+        max_conc = max(1, min(2, max_conc))
+
+        b_idx = 0
+        while b_idx < len(batches):
+            if self._should_abort_task(task_id, doc_id):
+                return "paused"
+            min_free_mb = int(cfg_model.get("min_free_memory_mb", 650))
+            avail_mb = psutil.virtual_memory().available / (1024 * 1024)
+            if avail_mb < min_free_mb:
+                self._pause_task(
+                    task_id, doc_id, "low_memory",
+                    f"系统可用内存约 {int(avail_mb)} MB，低于安全阈值（{min_free_mb} MB），已自动暂停翻译以保护系统和已保存数据。",
+                )
+                return "paused"
+            chunk = batches[b_idx:b_idx + max_conc]
+            if len(chunk) == 1:
+                results = [await _translate_one_batch(chunk[0])]
+            else:
+                results = await asyncio.gather(*(_translate_one_batch(b) for b in chunk))
+            if any(r == "paused" for r in results):
+                return "paused"
+            b_idx += len(chunk)
 
         # Finalize page status honestly based on sentence results.
         now2 = utc_now()
@@ -946,14 +964,18 @@ class BackgroundWorker:
                 (p_status, done, err, comp_at, now2, page_id),
             )
             # If user manually completed other sentences while running, sync count.
-            recompute_document_stats(conn, doc_id)
+            stats_after = recompute_document_stats(conn, doc_id)
             conn.execute(
                 "UPDATE translation_tasks SET completed_pages=(SELECT COUNT(*) FROM pages WHERE document_id=? AND status='completed'), "
                 "failed_pages=(SELECT COUNT(*) FROM pages WHERE document_id=? AND status='failed'), heartbeat_at=?, updated_at=? WHERE id=?",
                 (doc_id, doc_id, now2, now2, task_id),
             )
 
-        self._emit("page.updated", {"document_id": doc_id, "page_number": page_number, "page_id": page_id, "status": p_status})
+        self._emit("page.updated", {
+            "document_id": doc_id, "page_number": page_number, "page_id": page_id,
+            "status": p_status, "partial_batch": False,
+            "doc": _doc_progress_brief(stats_after, task_status="running"),
+        })
         self._emit("library.changed", {"reason": "page_finished", "document_id": doc_id, "page_number": page_number})
         return "continue"
 
@@ -1036,13 +1058,6 @@ class BackgroundWorker:
             self._emit("task.finished", {"document_id": doc_id, "task_id": task_id, "status": t_status})
             self._emit("document.updated", {"document_id": doc_id, "document": s, "reason": "task_finished"})
             self._emit("library.changed", {"reason": "task_finished"})
-
-        # Auto-extract term suggestions at completion of a translation pass.
-        if self.settings.get_group("translation").get("auto_extract_terms", True):
-            try:
-                self.glossary.auto_extract_from_translations(doc_id)
-            except Exception:
-                pass
 
     # ---------- Explicit task controls & retranslation ----------
 
@@ -1139,9 +1154,6 @@ class BackgroundWorker:
         cfg_model = self.settings.get_group("model")
         cfg_tr = self.settings.get_group("translation")
 
-        terms = self.glossary.get_prompt_terms(doc_id, limit=30)
-        confirmed_terms = [t for t in terms if t["confirmed"] == 1]
-        suggested_terms = [t for t in terms if t["confirmed"] == 0]
         ctx_before, ctx_after, section = self._page_context(doc_id, page_number)
         engine = TranslationEngine(
             self.model_manager.get_translation_provider(),
@@ -1176,10 +1188,8 @@ class BackgroundWorker:
                     context_before=ctx_before,
                     context_after=ctx_after,
                     section_title=section,
-                    confirmed_terms=confirmed_terms,
-                    suggested_terms=suggested_terms,
                     style=cfg_tr.get("style", "academic"),
-                    provider_settings=cfg_model,
+                    provider_settings={**cfg_model, "plamo_parallelism": self.model_manager.llama_parallelism()},
                 )
                 all_failures.update(failures)
                 for out in outputs:
@@ -1210,5 +1220,5 @@ class BackgroundWorker:
                 self.reader_service._finalize_page_if_ready(conn, doc_id, page_row["page_id"])
             recompute_document_stats(conn, doc_id)
 
-        self._emit("page.updated", {"document_id": doc_id, "page_number": page_number, "status": "retranslated"})
+        self._emit("page.updated", {"document_id": doc_id, "page_number": page_number, "status": "retranslated", "sentence_ids": list(sentence_ids)})
         return {"updated": total_updated, "manual_kept": manual_kept, "failed": all_failures}

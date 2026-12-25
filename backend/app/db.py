@@ -59,6 +59,28 @@ class Database:
             conn = self._new_conn(write=True)
             try:
                 conn.executescript(schema_sql)
+                # Glossary/terminology feature removed: back up legacy rows once to CSV, then drop the table.
+                has_gloss = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='glossary_terms'"
+                ).fetchone()
+                if has_gloss:
+                    import csv as _csv
+                    from datetime import datetime as _dt
+
+                    cur = conn.execute("SELECT * FROM glossary_terms")
+                    rows = cur.fetchall()
+                    cols = [d[0] for d in cur.description] if cur.description else []
+                    if rows and cols:
+                        bdir = self.path.parent / "backups"
+                        bdir.mkdir(parents=True, exist_ok=True)
+                        ts = _dt.now().strftime("%Y%m%d_%H%M%S")
+                        bpath = bdir / f"glossary_terms_removed_backup_{ts}.csv"
+                        with open(bpath, "w", encoding="utf-8-sig", newline="") as bf:
+                            w = _csv.writer(bf)
+                            w.writerow(cols)
+                            for r in rows:
+                                w.writerow([r[c] for c in cols])
+                    conn.execute("DROP TABLE IF EXISTS glossary_terms")
                 # Idempotent column migrations for databases created by older versions.
                 doc_cols = {r[1] for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
                 if "completion_confirmed" not in doc_cols:

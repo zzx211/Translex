@@ -48,9 +48,16 @@ PATTERNS: list[tuple[str, re.Pattern]] = [
 PLACEHOLDER_TEMPLATE = "__AC{index}__"
 
 
-def protect_text(text: str) -> ProtectedText:
+def select_protected_spans(text: str, allowed_labels: set[str] | None = None) -> list[tuple[int, int, str, str]]:
+    """Return sorted non-overlapping (start, end, raw, label) protected spans.
+
+    Priority order follows PATTERNS. `allowed_labels` optionally restricts to a subset of labels
+    (used by traditional NMT segmentation where splitting on tiny acronyms would hurt fluency).
+    """
     chosen: list[tuple[int, int, str, str]] = []
     for label, pattern in PATTERNS:
+        if allowed_labels is not None and label not in allowed_labels:
+            continue
         for m in pattern.finditer(text):
             s, e = m.span()
             raw = m.group(0)
@@ -70,6 +77,11 @@ def protect_text(text: str) -> ProtectedText:
             chosen.append((s, e, raw, label))
 
     chosen.sort(key=lambda item: item[0])
+    return chosen
+
+
+def protect_text(text: str) -> ProtectedText:
+    chosen = select_protected_spans(text)
     out: list[str] = []
     tokens: list[str] = []
     labels: list[str] = []

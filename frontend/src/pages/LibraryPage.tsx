@@ -329,7 +329,7 @@ export function LibraryPage() {
         <div className="space-y-2">
           <p className="font-medium text-ink">{doc.title}</p>
           <p>
-            此操作不可撤销，将同时删除本地原始 PDF、全部机器译文、人工修改记录、术语和阅读记录。建议先确认已有备份。
+            此操作不可撤销，将同时删除本地原始 PDF、全部机器译文、人工修改记录和阅读记录。建议先确认已有备份。
           </p>
         </div>
       ),

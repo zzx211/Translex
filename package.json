@@ -2,14 +2,18 @@
   "name": "academic-translator",
   "version": "1.0.0",
   "private": true,
-  "description": "Translex — 本地优先的学术双语阅读器",
+  "description": "本地优先的学术文献翻译与双语阅读管理系统",
   "type": "module",
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "build": "npm --prefix frontend run build",
     "start": "bash scripts/start.sh",
     "stop": "bash scripts/stop.sh",
-    "doctor": ".venv/bin/python scripts/doctor.py"
+    "doctor": ".venv/bin/python scripts/doctor.py",
+    "test": "npm run test:backend && npm run test:frontend",
+    "test:backend": ".venv/bin/python -m pytest backend/tests -q",
+    "test:frontend": "npm --prefix frontend run test",
+    "test:native": "bash native-macos/scripts/run_tests.sh"
   },
   "engines": {
     "node": ">=20"

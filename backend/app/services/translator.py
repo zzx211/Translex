@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import json
 import re
 from dataclasses import dataclass
@@ -49,14 +51,10 @@ def build_prompt_messages(
     context_before: str = "",
     context_after: str = "",
     section_title: str = "",
-    confirmed_terms: list[dict[str, Any]] | None = None,
-    suggested_terms: list[dict[str, Any]] | None = None,
     style: str = "academic",
     retry_feedback: str = "",
     profile: str = "hy_mt3",
 ) -> list[dict[str, str]]:
-    confirmed_terms = confirmed_terms or []
-    suggested_terms = suggested_terms or []
     style_text = (
         "严谨、忠实、简洁的学术论文风格，保持论证逻辑"
         if style == "academic"
@@ -65,10 +63,6 @@ def build_prompt_messages(
 
     if profile == "hy_mt3":
         payload: dict[str, Any] = {"style": style_text}
-        if confirmed_terms:
-            payload["glossary"] = {t["source_term"]: t["target_term"] for t in confirmed_terms[:25]}
-        if suggested_terms:
-            payload["glossary_reference"] = {t["source_term"]: t["target_term"] for t in suggested_terms[:12]}
         bg: dict[str, str] = {}
         if context_before:
             bg["context_before"] = context_before[-450:]
@@ -83,7 +77,7 @@ def build_prompt_messages(
         payload["translations"] = [{"id": it.sentence_id, "text": it.source_text} for it in items]
         user = (
             HY_MT3_FIXED_RULES
-            + "\n\n输入 JSON 数据（glossary 为必须采用的术语译法，键名与 id 保持不变，只翻译 text 的值）：\n"
+            + "\n\n输入 JSON 数据（键名与 id 保持不变，只翻译 text 的值）：\n"
             + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         )
         return [{"role": "user", "content": user}]
@@ -94,8 +88,6 @@ def build_prompt_messages(
         "忠实原文不增删；保持" + style_text + "；形如 __AC0__ 的占位符必须原样保留一次；"
         "所有数值和化学式保持不变；专业缩写保留原文；context_before/context_after 仅供理解上下文严禁输出。"
     )
-    if confirmed_terms:
-        system += "\n用户确认术语（最高优先级）：" + "；".join(f"{t['source_term']}={t['target_term']}" for t in confirmed_terms[:25])
     payload = {
         "context_before": context_before[-450:],
         "context_after": context_after[:450],
@@ -115,12 +107,10 @@ def build_single_prompt_messages(
     context_before: str = "",
     context_after: str = "",
     section_title: str = "",
-    confirmed_terms: list[dict[str, Any]] | None = None,
     style: str = "academic",
     retry_feedback: str = "",
     profile: str = "hy_mt3",
 ) -> list[dict[str, str]]:
-    confirmed_terms = confirmed_terms or []
     if profile == "hy_mt3":
         fixed = (
             "请将文本准确翻译为简体中文，风格为"
@@ -130,10 +120,6 @@ def build_single_prompt_messages(
             "只输出翻译后的结果，不要任何额外解释或引号。\n\n"
         )
         tail: list[str] = []
-        if confirmed_terms:
-            tail.append("参考下面的翻译（必须采用）：")
-            tail.extend(f"{t['source_term']} 翻译成 {t['target_term']}" for t in confirmed_terms[:15])
-            tail.append("")
         bg = []
         if context_before:
             bg.append(f"前文（勿译）：{context_before[-350:]}")
@@ -151,8 +137,6 @@ def build_single_prompt_messages(
         "Keep tokens like __AC0__ unchanged (each exactly once). Keep technical abbreviations. "
         "Use context only to understand meaning. Output ONLY the Chinese translation, no explanation."
     )
-    if confirmed_terms:
-        system += " Terms: " + "; ".join(f"{t['source_term']} = {t['target_term']}" for t in confirmed_terms[:15])
     user = protected_text
     if context_before or context_after:
         user = f"[Context only, do not translate: {context_before[-250:]} ... {context_after[:250]}]\n\n{protected_text}"
@@ -526,8 +510,67 @@ def _code_num_tokens(text: str) -> list[str]:
     )
 
 
-def _term_in_text(term: str, text: str) -> bool:
-    return re.search(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])", text, re.I) is not None
+_PLAMO_STOP_TOKENS = ["<|plamo:tag|>", "<|plamo:bos|>"]
+_PLAMO_LIGATURES = {"ﬁ": "fi", "ﬂ": "fl", "ﬀ": "ff", "ﬃ": "ffi", "ﬄ": "ffl"}
+
+
+def _plamo_pfml3_prompt(text: str) -> str:
+    """Official PFML3 prompt format for English -> Simplified Chinese (no bos: llama.cpp prepends it automatically)."""
+    return (
+        "<|plamo:tag|>dataset<|plamo:msg|>translation"
+        "<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>en<|plamo:msg|>"
+        + text
+        + "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>zh-hans<|plamo:msg|>"
+    )
+
+
+def _plamo_clean_source(text: str) -> str:
+    """Clean PDF encoding artifacts (ligatures, redundant spaces outside inline LaTeX) without touching formulas."""
+    t = "".join(_PLAMO_LIGATURES.get(ch, ch) for ch in (text or ""))
+    parts = t.split("$")
+    for i in range(0, len(parts), 2):
+        parts[i] = re.sub(r"[ \t]{2,}", " ", parts[i])
+    return "$".join(parts).strip()
+
+
+def _plamo_clean_output(text: str) -> str:
+    """Safe output normalization: removes wrappers/label leaks only; never reorders clauses or injects content."""
+    t = (text or "").strip()
+    t = re.sub(r"<\|plamo:[^|]*\|>", "", t).strip()
+    if len(t) >= 2 and ((t.startswith('"') and t.endswith('"')) or (t.startswith("“") and t.endswith("”"))):
+        t = t[1:-1].strip()
+    t = re.sub(r"^(译文|翻译|中文译文)\s*[:：]\s*", "", t)
+    t = t.replace("智能智能体", "智能体")
+    # Tidy spaces adjacent to CJK punctuation/brackets only (never touch ASCII periods/URLs/math).
+    t = re.sub(r"[ \t]+([，。！？；：、）】》」])", r"\1", t)
+    t = re.sub(r"([（【《「])[ \t]+", r"\1", t)
+    return t.strip()
+
+
+def _plamo_missing_literals(src: str, zh: str) -> list[str]:
+    """Semantic literal validation (zero false positives on unwrapped $2.3$->2.3 or omitted trailing URL dot)."""
+    norm = lambda s: re.sub(r"\s+", "", s).replace("\\%", "%")
+    nzh = norm(zh)
+    misses: list[str] = []
+    for m in re.finditer(r"https?://[^\s,，。]+", src):
+        u = m.group(0).rstrip(".")
+        if norm(u) not in nzh:
+            misses.append(u)
+    for m in re.finditer(r"\[\d+(?:\s*[,\-–]\s*\d+)*\]", src):
+        c = m.group(0)
+        if norm(c) not in nzh:
+            misses.append(c)
+    src_no_cmds = re.sub(r"\\[a-zA-Z]+", " ", src)
+    for m in re.finditer(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?(?![A-Za-z0-9])", src_no_cmds):
+        num = m.group(0)
+        if num not in zh:
+            misses.append(num)
+    for m in re.finditer(r"\$([^$]+)\$", src):
+        f = m.group(1)
+        if ("\\" in f or "^" in f or "_" in f) and len(f.strip()) >= 8:
+            if norm(f) not in nzh:
+                misses.append("$" + f[:30] + "...$")
+    return misses
 
 
 class TranslationEngine:
@@ -593,8 +636,6 @@ class TranslationEngine:
         context_before: str,
         context_after: str,
         section_title: str,
-        confirmed_terms: list[dict[str, Any]],
-        suggested_terms: list[dict[str, Any]],
         style: str,
         sampling: dict[str, Any],
         retry_feedback: str = "",
@@ -605,8 +646,6 @@ class TranslationEngine:
             context_before=context_before,
             context_after=context_after,
             section_title=section_title,
-            confirmed_terms=confirmed_terms,
-            suggested_terms=suggested_terms,
             style=style,
             retry_feedback=retry_feedback,
             profile=self.prompt_profile,
@@ -628,7 +667,6 @@ class TranslationEngine:
         good: list[TranslationOutput] = []
         bad: list[BatchItem] = []
         problems: list[str] = []
-        glossary_retry: dict[str, str] = {}
 
         for item in items:
             sid = item.sentence_id
@@ -643,29 +681,11 @@ class TranslationEngine:
                 problems.append(err)
             else:
                 assert restored is not None
-                # Confirmed glossary check -> ask once for correction; on later passes warning only.
-                glossary_miss = False
-                for term in confirmed_terms:
-                    en, zh = term["source_term"], term["target_term"]
-                    if zh and len(en) >= 3 and _term_in_text(en, view_item.source_text) and zh.lower() not in restored.lower():
-                        if not retry_feedback:
-                            bad.append(item)
-                            problems.append(f"术语 {en} 在句子 {sid} 中应译为“{zh}”，请修正。")
-                            glossary_miss = True
-                            break
-                        else:
-                            glossary_retry[sid] = (
-                                f"用户确认术语 {en}（{zh}）未出现在译文中，请检查术语译法。"
-                            )
-                if glossary_miss:
-                    continue
                 good.append(
                     TranslationOutput(sentence_id=sid, translation=restored, warning=None)
                 )
 
-        # Apply non-blocking glossary warnings to items that passed after retry.
-        # (First-pass glossary mismatch items were placed into `bad` above.)
-        return good, bad, "；".join(problems[:4]), glossary_retry
+        return good, bad, "；".join(problems[:4]), {}
 
     async def _translate_single_plain(
         self,
@@ -674,7 +694,6 @@ class TranslationEngine:
         context_before: str,
         context_after: str,
         section_title: str,
-        confirmed_terms: list[dict[str, Any]],
         style: str,
         sampling: dict[str, Any],
         original_source: str,
@@ -689,7 +708,6 @@ class TranslationEngine:
                 context_before=context_before,
                 context_after=context_after,
                 section_title=section_title,
-                confirmed_terms=confirmed_terms,
                 style=style,
                 retry_feedback=feedback,
                 profile=self.prompt_profile,
@@ -715,11 +733,7 @@ class TranslationEngine:
                 last_err = err
                 continue
             assert restored is not None
-            warning = None
-            for term in confirmed_terms:
-                if _term_in_text(term["source_term"], original_source) and term["target_term"].lower() not in restored.lower():
-                    warning = f"术语“{term['source_term']}”的建议译法为“{term['target_term']}”，请核对。"
-            return TranslationOutput(sentence_id=item.sentence_id, translation=restored, warning=warning), ""
+            return TranslationOutput(sentence_id=item.sentence_id, translation=restored, warning=None), ""
         return None, last_err
 
     async def _translate_single_unmasked(
@@ -729,7 +743,6 @@ class TranslationEngine:
         context_before: str,
         context_after: str,
         section_title: str,
-        confirmed_terms: list[dict[str, Any]],
         style: str,
         sampling: dict[str, Any],
         max_attempts: int = 2,
@@ -758,7 +771,6 @@ class TranslationEngine:
                 context_before=context_before,
                 context_after=context_after,
                 section_title=section_title,
-                confirmed_terms=confirmed_terms,
                 style=style,
                 retry_feedback=feedback,
                 profile=self.prompt_profile,
@@ -788,11 +800,7 @@ class TranslationEngine:
                 last_err = f"原文直译遗漏关键引用/链接：{', '.join(missing_lit[:4])}。"
                 feedback = last_err + "请将 DOI、URL、引用编号原样写入译文。"
                 continue
-            warning = None
-            for term in confirmed_terms:
-                if _term_in_text(term["source_term"], original_source) and term["target_term"].lower() not in restored.lower():
-                    warning = f"术语“{term['source_term']}”的建议译法为“{term['target_term']}”，请核对。"
-            return TranslationOutput(sentence_id=item.sentence_id, translation=restored, warning=warning), ""
+            return TranslationOutput(sentence_id=item.sentence_id, translation=restored, warning=None), ""
         return None, last_err
 
     async def translate_batch(
@@ -801,18 +809,24 @@ class TranslationEngine:
         context_before: str = "",
         context_after: str = "",
         section_title: str = "",
-        confirmed_terms: list[dict[str, Any]] | None = None,
-        suggested_terms: list[dict[str, Any]] | None = None,
         style: str = "academic",
         temperature: float | None = None,
         max_attempts: int = 3,
         provider_settings: dict[str, Any] | None = None,
     ) -> tuple[list[TranslationOutput], dict[str, str]]:
-        confirmed_terms = confirmed_terms or []
-        suggested_terms = suggested_terms or []
         ps = dict(provider_settings or {})
         if temperature is not None:
             ps["temperature"] = temperature
+        if getattr(self.provider, "kind", None) == "ct2_nmt":
+            return await self._translate_batch_nmt(
+                items,
+                provider_settings=ps,
+            )
+        if self.prompt_profile == "plamo_pfml3" and getattr(self.provider, "complete_text", None) is not None:
+            return await self._translate_batch_plamo(
+                items,
+                provider_settings=ps,
+            )
         sampling = self._sampling(ps)
 
         protected_map: dict[str, ProtectedText] = {}
@@ -850,14 +864,12 @@ class TranslationEngine:
             last_error = "模型输出未通过完整性检查"
             for attempt in range(max_attempts):
                 try:
-                    good, bad, fb, glossary_warnings = await self._translate_batch_once(
+                    good, bad, fb, _extra = await self._translate_batch_once(
                         items=pending,
                         protected_map=protected_map,
                         context_before=context_before,
                         context_after=context_after,
                         section_title=section_title,
-                        confirmed_terms=confirmed_terms,
-                        suggested_terms=suggested_terms,
                         style=style,
                         sampling=sampling,
                         retry_feedback=feedback,
@@ -866,19 +878,14 @@ class TranslationEngine:
                 except ModelError:
                     raise
                 except TranslationValidationError as exc:
-                    good, bad, fb, glossary_warnings = [], list(pending), exc.message, {}
+                    good, bad, fb, _extra = [], list(pending), exc.message, {}
 
-                for o in good:
-                    o.warning = glossary_warnings.get(o.sentence_id)
                 outputs.extend(good)
                 pending = bad
                 feedback = fb
                 last_error = fb or last_error
                 if not pending:
                     return
-                # Feedback next round contains only pending items, and avoid re-asking glossary forever.
-                if fb and ("术语" in fb and attempt >= 1):
-                    feedback = ""
 
             if len(pending) > 1 and depth < 3:
                 mid = max(1, len(pending) // 2)
@@ -894,7 +901,6 @@ class TranslationEngine:
                     context_before=context_before,
                     context_after=context_after,
                     section_title=section_title,
-                    confirmed_terms=confirmed_terms,
                     style=style,
                     sampling=sampling,
                     original_source=original_sources.get(item.sentence_id, item.source_text),
@@ -909,7 +915,6 @@ class TranslationEngine:
                         context_before=context_before,
                         context_after=context_after,
                         section_title=section_title,
-                        confirmed_terms=confirmed_terms,
                         style=style,
                         sampling=sampling,
                         max_attempts=2,
@@ -933,3 +938,183 @@ class TranslationEngine:
         order_map = {item.sentence_id: idx for idx, item in enumerate(items)}
         outputs.sort(key=lambda o: order_map.get(o.sentence_id, 0))
         return outputs, failures
+
+    async def _translate_batch_plamo(
+        self,
+        items: list[BatchItem],
+        provider_settings: dict[str, Any] | None = None,
+    ) -> tuple[list[TranslationOutput], dict[str, str]]:
+        """Tuned PLaMo PFML3 direct path: per-sentence PFML3 prompts with bounded parallelism (matches llama KV slots),
+        source ligature/space cleanup, dynamic max_tokens, safe output normalization and semantic literal checks.
+
+        Never uses JSON wrappers (PLaMo is a translation-only model, not instruction-tuned), never injects user
+        glossaries or fake few-shot history pairs, and never splices fragmented clauses back together.
+        """
+        complete_fn = getattr(self.provider, "complete_text", None)
+        if complete_fn is None:
+            raise ModelError("config", "当前模型服务不支持 PFML3 直连翻译接口。")
+
+        ps = provider_settings or {}
+        conc = max(1, min(4, int(ps.get("plamo_parallelism") or 4)))
+        sem = asyncio.Semaphore(conc)
+
+        results_by_id: dict[str, tuple[str, str | None]] = {}
+        to_translate: list[BatchItem] = []
+
+        for item in items:
+            src = item.source_text
+            if item.kind == "formula" or is_dense_numeric_data(src) or (item.kind != "heading" and (is_non_sentence_label(src) or is_table_header_list_row(src) or is_code_config_label(src) or is_pseudocode_statement(src) or is_person_name_list(src))):
+                results_by_id[item.sentence_id] = (src, None)
+                continue
+            zh_head = local_heading_translation(src)
+            if zh_head is not None and (item.kind == "heading" or re.fullmatch(r"\s*(?:\d+(?:\.\d+)*)?\.?\s*[A-Za-z &\-]+\s*", src)):
+                results_by_id[item.sentence_id] = (zh_head, None)
+                continue
+            to_translate.append(item)
+
+        async def _one(item: BatchItem) -> None:
+            clean_src = _plamo_clean_source(item.source_text)
+            if not clean_src:
+                results_by_id[item.sentence_id] = (item.source_text, None)
+                return
+            mt = max(96, min(768, int(len(clean_src.split()) * 2.5) + 64))
+            prompt = _plamo_pfml3_prompt(clean_src)
+            async with sem:
+                try:
+                    raw = await complete_fn(prompt, max_tokens=mt, temperature=0.0, stop=_PLAMO_STOP_TOKENS)
+                    best = _plamo_clean_output(raw)
+                    m1 = len(_plamo_missing_literals(clean_src, best))
+                    if m1 > 0:
+                        raw2 = await complete_fn(prompt, max_tokens=min(768, mt + 128), temperature=0.2, stop=_PLAMO_STOP_TOKENS)
+                        cand = _plamo_clean_output(raw2)
+                        if len(_plamo_missing_literals(clean_src, cand)) < m1:
+                            best = cand
+                    missing = _plamo_missing_literals(clean_src, best)
+                    if not best.strip():
+                        results_by_id[item.sentence_id] = (item.source_text, "模型该句返回为空，已保留原文。")
+                    else:
+                        warn = "个别数值或链接与原文不完全一致，建议核对。" if missing else None
+                        results_by_id[item.sentence_id] = (best, warn)
+                except ModelError as exc:
+                    if exc.kind in ("offline", "crash"):
+                        raise
+                    results_by_id[item.sentence_id] = ("", None)
+                except Exception:
+                    results_by_id[item.sentence_id] = ("", None)
+
+        # Run concurrently but preserve ModelError propagation for server-down cases: use tasks and inspect.
+        tasks = [asyncio.create_task(_one(it)) for it in to_translate]
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            raise
+
+        failures: dict[str, str] = {}
+        fatal_offline: ModelError | None = None
+        for it, r in zip(to_translate, results):
+            if isinstance(r, BaseException):
+                if isinstance(r, ModelError) and r.kind in ("offline", "crash") and fatal_offline is None:
+                    fatal_offline = r
+                else:
+                    failures[it.sentence_id] = f"模型重译该句异常：{str(r)[:120]}"
+                continue
+            txt, warn = results_by_id.get(it.sentence_id, ("", None))
+            if not txt:
+                failures[it.sentence_id] = "本地模型该句未返回有效译文，原文已保留，可稍后重试。"
+                continue
+            results_by_id[it.sentence_id] = (txt, warn)
+
+        if fatal_offline is not None:
+            raise fatal_offline
+
+        pos_map = {it.sentence_id: i for i, it in enumerate(items)}
+        out_ids = list(results_by_id.keys())
+        out_ids.sort(key=lambda sid: pos_map.get(sid, 0))
+        all_out = [TranslationOutput(sentence_id=sid, translation=results_by_id[sid][0], warning=results_by_id[sid][1]) for sid in out_ids]
+        return all_out, failures
+
+    async def _translate_batch_nmt(
+        self,
+        items: list[BatchItem],
+        provider_settings: dict[str, Any] | None = None,
+    ) -> tuple[list[TranslationOutput], dict[str, str]]:
+        """Direct CTranslate2 + OPUS-MT translation with verbatim literal segmentation and splicing."""
+        from .nmt_service import join_nmt_pieces, segment_text_for_nmt
+
+        ps = provider_settings or {}
+        beam = ps.get("nmt_beam_size")
+        translate_fn = getattr(self.provider, "translate_texts", None)
+        if translate_fn is None:
+            raise ModelError("config", "当前提供方不是 CTranslate2 本地机翻。")
+
+        results_by_id: dict[str, tuple[str, str | None]] = {}
+        flat_prose: list[str] = []
+        # Per item: list of (is_verbatim, literal_or_flat_index, original_text_for_verbatim)
+        per_item: dict[str, list[tuple[bool, int | str, str]]] = {}
+        order: list[str] = []
+
+        for item in items:
+            src = item.source_text
+            # Identical non-prose protections to the LLM route: formulas, numeric rows, code/config,
+            # pseudocode, person-name lists and standard headings never hit the NMT model.
+            if item.kind == "formula" or is_dense_numeric_data(src) or (item.kind != "heading" and (is_non_sentence_label(src) or is_table_header_list_row(src) or is_code_config_label(src) or is_pseudocode_statement(src) or is_person_name_list(src))):
+                results_by_id[item.sentence_id] = (src, None)
+                continue
+            zh_head = local_heading_translation(src)
+            if zh_head is not None and (item.kind == "heading" or re.fullmatch(r"\s*(?:\d+(?:\.\d+)*)?\.?\s*[A-Za-z &\-]+\s*", src)):
+                results_by_id[item.sentence_id] = (zh_head, None)
+                continue
+
+            raw_pieces = segment_text_for_nmt(src)
+            entries: list[tuple[bool, int | str, str]] = []
+            for is_lit, content in raw_pieces:
+                # Literals and segments without English letters (pure numbers / operators / punctuation)
+                # are never sent to NMT — they stay byte-for-byte verbatim.
+                if is_lit or not re.search(r"[A-Za-z]", content):
+                    entries.append((True, content, content))
+                else:
+                    idx = len(flat_prose)
+                    flat_prose.append(content.strip())
+                    entries.append((False, idx, content))
+            per_item[item.sentence_id] = entries
+            order.append(item.sentence_id)
+
+        translated_flat: list[str] = []
+        if flat_prose:
+            # Strip leading/trailing whitespace sent to NMT so SentencePiece sees clean word boundaries.
+            translated_flat = await translate_fn(flat_prose, beam_size=beam)
+            if len(translated_flat) < len(flat_prose):
+                translated_flat = list(translated_flat) + [""] * (len(flat_prose) - len(translated_flat))
+
+        failures: dict[str, str] = {}
+        for item in items:
+            sid = item.sentence_id
+            if sid in results_by_id:
+                txt, warn = results_by_id[sid]
+                results_by_id[sid] = (txt or item.source_text, warn)
+                continue
+            entries = per_item.get(sid, [])
+            pieces: list[tuple[bool, str]] = []
+            for is_verbatim, key, orig in entries:
+                if is_verbatim:
+                    pieces.append((True, str(key)))
+                else:
+                    z = translated_flat[int(key)] if int(key) < len(translated_flat) else ""
+                    # Extreme edge-case fallback: never emit an empty sentence for non-empty prose.
+                    pieces.append((False, z if z.strip() else orig.strip()))
+            joined = join_nmt_pieces(pieces).strip() or item.source_text
+
+            warning: str | None = None
+            if len(WORD_RE.findall(item.source_text)) >= 4 and len(CJK_RE.findall(joined)) == 0:
+                warning = "本地机翻该句未产生中文字符（含较多专名或缩写），可在编辑中修改或切换本地大模型重译。"
+
+            results_by_id[sid] = (joined, warning)
+
+        # All items (both pre-filtered and NMT-translated) returned in original input order.
+        pos_map = {it.sentence_id: i for i, it in enumerate(items)}
+        all_out = [TranslationOutput(sentence_id=sid, translation=results_by_id[sid][0], warning=results_by_id[sid][1]) for sid in results_by_id]
+        all_out.sort(key=lambda o: pos_map.get(o.sentence_id, 0))
+        return all_out, failures

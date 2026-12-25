@@ -42,6 +42,7 @@ class SentenceUpdate(BaseModel):
 
 class SentenceRetranslateRequest(BaseModel):
     replace_manual: bool = False
+    background: bool = False
 
 
 class PageRetranslateRequest(BaseModel):
@@ -74,20 +75,6 @@ class ReadingPositionRequest(BaseModel):
     scroll_ratio: float = 0.0
     client_session_id: str = ""
     duration_delta: int = 0
-
-
-class TermCreate(BaseModel):
-    source_term: str
-    target_term: str
-    scope: str = "global"
-    document_id: str | None = None
-    confirmed: bool = True
-
-
-class TermUpdate(BaseModel):
-    source_term: str | None = None
-    target_term: str | None = None
-    confirmed: bool | None = None
 
 
 class SettingsPatch(BaseModel):

@@ -36,12 +36,30 @@ if [ ! -x "${VENV_PY}" ]; then
 fi
 
 if ! "${VENV_PY}" -c "import fastapi, pymupdf, httpx, docx, psutil, rapidocr_onnxruntime" >/dev/null 2>&1; then
-  echo "[2/5] 正在安装后端依赖（首次需要联网下载依赖包）…"
-  if command -v uv >/dev/null 2>&1; then
-    uv pip install --python "${VENV_PY}" -r "${ROOT_DIR}/backend/requirements.txt"
-  else
-    "${VENV_PY}" -m pip install --upgrade pip
-    "${VENV_PY}" -m pip install -r "${ROOT_DIR}/backend/requirements.txt"
+  echo "[2/5] 正在安装后端依赖（首次需要联网下载依赖包，默认优先国内镜像）…"
+  # Domestic-first PyPI mirrors with automatic fallback to official PyPI.
+  PIP_INDEXES=(
+    "https://mirrors.aliyun.com/pypi/simple/"
+    "https://pypi.tuna.tsinghua.edu.cn/simple/"
+    "https://pypi.org/simple/"
+  )
+  PIP_OK=0
+  for IDX in "${PIP_INDEXES[@]}"; do
+    echo "  尝试软件源: ${IDX}"
+    if command -v uv >/dev/null 2>&1; then
+      if uv pip install --python "${VENV_PY}" --index-url "${IDX}" -r "${ROOT_DIR}/backend/requirements.txt"; then
+        PIP_OK=1; break
+      fi
+    else
+      "${VENV_PY}" -m pip install --index-url "${IDX}" --upgrade pip || true
+      if "${VENV_PY}" -m pip install --index-url "${IDX}" -r "${ROOT_DIR}/backend/requirements.txt"; then
+        PIP_OK=1; break
+      fi
+    fi
+  done
+  if [ "${PIP_OK}" -ne 1 ]; then
+    echo "错误：所有 PyPI 软件源均安装失败，请检查网络连接后重试。" >&2
+    exit 1
   fi
 else
   echo "[2/5] 后端依赖已就绪。"

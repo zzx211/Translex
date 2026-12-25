@@ -26,6 +26,17 @@ def default_data_dir() -> Path:
     return Path.home() / "Library" / "Application Support" / "AcademicTranslator"
 
 
+def supports_local_llama() -> bool:
+    """Whether this build/runtime includes local llama.cpp features (local LLM translation & GLM-OCR).
+
+    Intel macOS builds intentionally ship WITHOUT llama.cpp (CTranslate2 local NMT + third-party APIs only).
+    Non-macOS dev/test hosts keep default True unless explicitly on macOS x86_64.
+    """
+    if platform.system() == "Darwin" and platform.machine() in ("x86_64", "amd64"):
+        return False
+    return True
+
+
 def resolve_data_dir() -> tuple[Path, bool]:
     """Return (data_dir, locked_by_env)."""
     env_dir = os.environ.get("ACADEMIC_TRANSLATOR_DATA_DIR")

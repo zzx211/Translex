@@ -5,6 +5,7 @@ import type {
   LibrarySummary,
   ModelStatus,
   SettingsData,
+  SettingsPatch,
   SettingsResponse,
 } from "../types";
 import { useToast } from "../components/ui/toast";
@@ -26,7 +27,8 @@ interface AppContextValue {
   ready: boolean;
   settings: SettingsData;
   appInfo: SettingsResponse["app"];
-  updateSettings: (patch: Partial<SettingsData>) => Promise<void>;
+  updateSettings: (patch: SettingsPatch) => Promise<void>;
+  refreshSettings: () => Promise<void>;
   completeOnboarding: () => Promise<void>;
   onboardingOpen: boolean;
   setOnboardingOpen: (v: boolean) => void;
@@ -86,7 +88,6 @@ const ALL_SSE_EVENTS = [
   "model.recovering",
   "folders.changed",
   "library.changed",
-  "glossary.changed",
   "data.restored",
   "data.migrated",
   "data.maintenance",
@@ -95,8 +96,11 @@ const ALL_SSE_EVENTS = [
 
 const DEFAULT_SETTINGS: SettingsData = {
   model: {
-    provider: "llama_cpp",
-    model_key: "hy-mt3-1.8b-q8",
+    provider: "ct2_nmt",
+    nmt_beam_size: 2,
+    nmt_threads: 8,
+    nmt_auto_download: true,
+    model_key: "plamo-3-translate-0.8b-q4",
     custom_model_path: "",
     binary_path: "",
     context_size: 4096,
@@ -120,7 +124,6 @@ const DEFAULT_SETTINGS: SettingsData = {
   translation: {
     style: "academic",
     preserve_references: true,
-    auto_extract_terms: true,
     target_language: "zh-CN",
     source_language: "en",
   },
@@ -154,6 +157,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     onboarding_completed: true,
     data_dir: "",
     platform: "macOS",
+    supports_llama: true,
   });
   const [onboardingOpen, setOnboardingOpen] = React.useState(false);
   const [modelStatus, setModelStatus] = React.useState<ModelStatus | null>(null);
@@ -381,7 +385,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [sseConnected]);
 
   const updateSettings = React.useCallback(
-    async (patch: Partial<SettingsData>) => {
+    async (patch: SettingsPatch) => {
       const prev = settings;
       const optimistic: SettingsData = {
         model: { ...settings.model, ...(patch.model || {}) },
@@ -404,6 +408,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [settings, toast]
   );
+
+  const refreshSettings = React.useCallback(async () => {
+    try {
+      const s = await api.getSettings();
+      setSettings(s.settings);
+      setAppInfo((prev) => ({ ...prev, ...s.app }));
+    } catch {
+      // Quiet: settings refresh is best-effort.
+    }
+  }, []);
 
   const completeOnboarding = React.useCallback(async () => {
     setOnboardingOpen(false);
@@ -652,6 +666,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       settings,
       appInfo,
       updateSettings,
+      refreshSettings,
       completeOnboarding,
       onboardingOpen,
       setOnboardingOpen,
@@ -676,7 +691,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       cancelUpload,
     }),
     [
-      ready, settings, appInfo, updateSettings, completeOnboarding, onboardingOpen,
+      ready, settings, appInfo, updateSettings, refreshSettings, completeOnboarding, onboardingOpen,
       modelStatus, refreshModelStatus, startModel, stopModel, installModel, switchModel,
       testModel, cancelInstall, modelBusyAction, summary, refreshSummary, sseConnected,
       maintenanceReason, activeTasks, subscribeEvent, uploadItems, enqueueFiles,

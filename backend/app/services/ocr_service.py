@@ -26,6 +26,7 @@ import httpx
 
 from ..config import PROJECT_ROOT
 from ..utils import AppError
+from .download_sources import hf_file_urls
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ GLM_OCR_FILES: list[dict[str, Any]] = [
         "key": "model",
         "filename": "GLM-OCR-Q8_0.gguf",
         "url": "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf",
+        "urls": hf_file_urls("ggml-org/GLM-OCR-GGUF", "GLM-OCR-Q8_0.gguf", ms_repo="ggml-org/GLM-OCR-GGUF"),
         "size_bytes": 950433408,
         "sha256": "45bc244a6446aff850521dc41f18bc8d7105ad5f0c2c8c28af04e7cc4f4d50b1",
     },
@@ -42,6 +44,7 @@ GLM_OCR_FILES: list[dict[str, Any]] = [
         "key": "mmproj",
         "filename": "mmproj-GLM-OCR-Q8_0.gguf",
         "url": "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf",
+        "urls": hf_file_urls("ggml-org/GLM-OCR-GGUF", "mmproj-GLM-OCR-Q8_0.gguf", ms_repo="ggml-org/GLM-OCR-GGUF"),
         "size_bytes": 484403648,
         "sha256": "9c4b58e33e316ed142eb5dcb41abec3844d3e6e5dc361ffb782c3fa9d175141f",
     },
@@ -110,6 +113,20 @@ class GLMOCRService:
         return None
 
     def status(self) -> dict[str, Any]:
+        from ..config import supports_local_llama
+        if not supports_local_llama():
+            return {
+                "engine": "GLM-OCR",
+                "model_name": "GLM-OCR Q8_0（本地视觉识别）",
+                "supported": False,
+                "state": "unsupported",
+                "installed": False,
+                "running": False,
+                "model_path": None,
+                "mmproj_path": None,
+                "last_error": None,
+                "download": {"active": False, "percent": 0.0, "filename": "", "downloaded_bytes": 0, "total_bytes": 0},
+            }
         files = self.resolve_files()
         running = self._process is not None and self._process.poll() is None and self.base_url is not None
         if self.download["active"]:
@@ -125,6 +142,7 @@ class GLMOCRService:
         return {
             "engine": "GLM-OCR",
             "model_name": "GLM-OCR Q8_0（本地视觉识别）",
+            "supported": True,
             "state": st,
             "installed": files is not None,
             "running": running,
@@ -136,6 +154,9 @@ class GLMOCRService:
 
     async def ensure_downloaded(self) -> None:
         """Download missing GGUF/mmproj with Range resume + official SHA-256 verification."""
+        from ..config import supports_local_llama
+        if not supports_local_llama():
+            raise AppError(400, "当前 Intel 精简版未启用此扩展组件。", "LLAMA_NOT_SUPPORTED")
         if self.resolve_files() is not None:
             return
         if self._download_task is not None and not self._download_task.done():
@@ -188,35 +209,57 @@ class GLMOCRService:
         return await asyncio.to_thread(_calc)
 
     async def _download_one(self, spec: dict[str, Any], target: Path, part: Path, base_done: int, total_all: int) -> None:
-        expected = spec["size_bytes"]
-        pos = part.stat().st_size if part.exists() else 0
-        headers = {"Range": f"bytes={pos}-"} if pos > 0 else {}
-        mode = "ab" if pos > 0 else "wb"
-        timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)
+        """Download with domestic-mirror-first failover (ModelScope -> hf-mirror -> HF official), resume + SHA-256."""
+        expected = int(spec["size_bytes"])
+        urls = list(spec.get("urls") or [spec["url"]])
+        timeout = httpx.Timeout(connect=12.0, read=45.0, write=30.0, pool=15.0)
+        last_err: Exception | None = None
+
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            async with client.stream("GET", spec["url"], headers=headers) as resp:
-                if resp.status_code not in (200, 206):
-                    raise AppError(503, f"下载 GLM-OCR 失败（HTTP {resp.status_code}）。", "OCR_DOWNLOAD_HTTP_ERROR")
-                if resp.status_code == 200 and pos > 0:
-                    pos = 0
-                    mode = "wb"
-                self.download["filename"] = spec["filename"]
-                with open(part, mode) as f:
-                    async for chunk in resp.aiter_bytes(64 * 1024):
-                        if self._cancel_event.is_set() or self._shutting_down:
-                            raise OCRDownloadCancelled()
-                        f.write(chunk)
-                        pos += len(chunk)
-                        done = base_done + min(pos, expected)
-                        self.download["downloaded_bytes"] = done
-                        self.download["percent"] = round(min(99.9, done / total_all * 100), 1)
-                    f.flush()
-                    os.fsync(f.fileno())
-        digest = await self._sha256(part)
-        if part.stat().st_size != expected or digest != spec["sha256"]:
-            part.unlink(missing_ok=True)
-            raise AppError(500, f"{spec['filename']} 的 SHA-256 校验不通过，已删除损坏文件。", "OCR_SHA_MISMATCH")
-        os.replace(part, target)
+            for url in urls:
+                if self._cancel_event.is_set() or self._shutting_down:
+                    raise OCRDownloadCancelled()
+                try:
+                    pos = part.stat().st_size if part.exists() else 0
+                    headers = {"Range": f"bytes={pos}-"} if pos > 0 else {}
+                    mode = "ab" if pos > 0 else "wb"
+                    async with client.stream("GET", url, headers=headers) as resp:
+                        if resp.status_code == 416 and pos == expected:
+                            pass  # Already complete on disk; verify hash below.
+                        else:
+                            if resp.status_code not in (200, 206):
+                                raise AppError(503, f"下载组件失败（HTTP {resp.status_code}）。", "OCR_DOWNLOAD_HTTP_ERROR")
+                            if resp.status_code == 200 and pos > 0:
+                                pos = 0
+                                mode = "wb"
+                            self.download["filename"] = spec["filename"]
+                            with open(part, mode) as f:
+                                async for chunk in resp.aiter_bytes(64 * 1024):
+                                    if self._cancel_event.is_set() or self._shutting_down:
+                                        raise OCRDownloadCancelled()
+                                    f.write(chunk)
+                                    pos += len(chunk)
+                                    done = base_done + min(pos, expected)
+                                    self.download["downloaded_bytes"] = done
+                                    self.download["percent"] = round(min(99.9, done / max(1, total_all) * 100), 1)
+                                f.flush()
+                                os.fsync(f.fileno())
+
+                    if part.stat().st_size != expected:
+                        raise AppError(503, f"{spec['filename']} 下载不完整，将切换镜像续传。", "OCR_DOWNLOAD_PARTIAL")
+                    digest = await self._sha256(part)
+                    if digest != spec["sha256"]:
+                        part.unlink(missing_ok=True)
+                        last_err = AppError(500, f"{spec['filename']} 的 SHA-256 校验不通过，已删除损坏文件并切换镜像。", "OCR_SHA_MISMATCH")
+                        continue
+                    os.replace(part, target)
+                    return
+                except OCRDownloadCancelled:
+                    raise
+                except Exception as exc:
+                    last_err = exc
+                    continue
+        raise last_err or AppError(503, f"{spec['filename']} 下载失败（所有镜像源均不可用）。", "OCR_DOWNLOAD_HTTP_ERROR")
 
     def cancel_download(self) -> bool:
         if self.download["active"]:

@@ -31,7 +31,7 @@ export function OnboardingDialog() {
     testModel,
   } = useApp();
   const { toast } = useToast();
-  const [selectedKey, setSelectedKey] = React.useState("hy-mt3-1.8b-q8");
+  const [selectedKey, setSelectedKey] = React.useState("plamo-3-translate-0.8b-q4");
   const [localBusy, setLocalBusy] = React.useState(false);
   const proofRef = React.useRef<HTMLDivElement>(null);
   const autoTriedRef = React.useRef(false);
@@ -90,7 +90,7 @@ export function OnboardingDialog() {
 
   const phaseText: Record<string, string> = {
     runtime: "正在下载 llama.cpp 本地推理引擎",
-    model: "正在下载 Hy-MT3 学术翻译模型",
+    model: "正在下载本地学术翻译模型",
     verify: "正在校验本地模型文件完整性（SHA-256）",
     starting: "正在本机内存中加载模型（无需下载）",
     self_test: "正在执行真实翻译自检",
@@ -134,6 +134,56 @@ export function OnboardingDialog() {
   const catalog = st?.catalog || [];
   const hw = st?.hardware;
 
+  // Default traditional NMT route: lightweight (~80 MB) local OPUS-MT model, no 2 GB GGUF download required.
+  if (st?.provider === "ct2_nmt" || (st?.provider_setting as string | undefined) === "ct2_nmt") {
+    const nmtReady = Boolean((st as any)?.nmt_installed || (st as any)?.nmt?.installed);
+    return (
+      <Dialog open={onboardingOpen} onOpenChange={(open) => { if (!open) completeOnboarding(); }}>
+        <DialogContent wide hideClose className="max-w-xl" onPointerDownOutside={(e) => e.preventDefault()}>
+          <div className="border-b border-border px-7 pt-5 pb-4 relative">
+            <div className="flex items-center gap-2 text-xs font-medium text-accent mb-2">
+              <Lock className="h-3.5 w-3.5" />
+              本地优先 · 完全离线推理
+            </div>
+            <h2 className="text-[20px] font-semibold text-ink">欢迎使用 Translex</h2>
+            <p className="mt-1.5 text-sm text-secondary leading-relaxed">
+              默认翻译引擎已预置为 <strong>CTranslate2 + OPUS-MT</strong> 本地机翻（int8 量化，模型仅约 80 MB），开箱即可极速翻译全文，无需下载 2GB 大模型。
+            </p>
+            <button type="button" aria-label="关闭引导" onClick={completeOnboarding} className="absolute right-5 top-5 rounded-md p-1.5 text-muted hover:bg-surface-subtle hover:text-ink">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <DialogBody className="px-7 py-4 space-y-3">
+            <div className="rounded-lg border border-border bg-surface-subtle p-3.5 flex items-center justify-between">
+              <div className="text-xs text-secondary">
+                {nmtReady ? "本地机翻模型已安装并可用" : "首次翻译将自动下载模型（约 10 秒），也可立即预装"}
+              </div>
+              {downloading ? (
+                <span className="text-xs text-accent flex items-center gap-1.5"><Loader2 className="h-3.5 w-3.5 animate-spin" /> 下载中 {(st?.download?.percent || 0).toFixed(0)}%</span>
+              ) : !nmtReady ? (
+                <Button size="sm" variant="outline" loading={localBusy} onClick={async () => {
+                  setLocalBusy(true);
+                  try {
+                    await api.installNMT();
+                    await refreshModelStatus();
+                    toast({ type: "info", title: "已开始下载并自检本地机翻模型" });
+                  } finally { setLocalBusy(false); }
+                }}>
+                  立即预装（80 MB）
+                </Button>
+              ) : (
+                <CheckCircle2 className="h-4 w-4 text-accent" />
+              )}
+            </div>
+          </DialogBody>
+          <DialogFooter className="px-7 py-4 border-t border-border flex justify-end">
+            <Button variant="default" onClick={completeOnboarding}>开始使用</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
   return (
     <Dialog open={onboardingOpen} onOpenChange={(open) => { if (!open) completeOnboarding(); }}>
       <DialogContent wide hideClose className="max-w-2xl" onPointerDownOutside={(e) => e.preventDefault()}>
@@ -142,11 +192,11 @@ export function OnboardingDialog() {
             <Lock className="h-3.5 w-3.5" />
             本地优先 · 文献与译文不上传任何云端服务
           </div>
-          <h2 className="text-[22px] font-semibold text-ink tracking-tight">欢迎使用 Academic Translator</h2>
+          <h2 className="text-[22px] font-semibold text-ink tracking-tight">欢迎使用 Translex</h2>
           <p className="mt-1.5 text-sm text-secondary leading-relaxed">
             {st?.model_installed && st?.binary_installed
               ? "已检测到本机已有的翻译模型与 llama.cpp 推理引擎，将直接复用本地文件启动，无需重新下载安装。"
-              : "在开始翻译前，应用会使用部署在你 Mac 本地的 Hy-MT3 专用翻译模型。以下检查与安装只需一次，日常打开即可直接阅读。"}
+              : "在开始翻译前，应用会使用部署在你 Mac 本地的专用学术翻译模型。以下检查与安装只需一次，日常打开即可直接阅读。"}
           </p>
           <button
             type="button"
@@ -218,13 +268,13 @@ export function OnboardingDialog() {
                 ? catalog
                 : [
                     {
-                      key: "hy-mt3-1.8b-q8",
-                      short_name: "Hy-MT3 1.8B Q8_0",
-                      name: "Hy-MT3 1.8B 高精度版（Q8_0）",
-                      size_bytes: 1908528448,
+                      key: "plamo-3-translate-0.8b-q4",
+                      short_name: "PLaMo 3 0.8B Q4_K_M",
+                      name: "PLaMo 3 Translate 0.8B（llama 默认）",
+                      size_bytes: 573126848,
                       recommended: true,
-                      min_ram_gb: 6,
-                      description: "默认推荐。腾讯混元新一代专用翻译模型，Q8_0 高精度量化；6GB 内存可运行，8GB 及以上更从容。",
+                      min_ram_gb: 3,
+                      description: "llama 默认推荐。PFN PLaMo 3 Translate 0.8B 专用翻译模型，0.57GB 权重、速度快内存省；已做学术翻译调优。",
                       installed: false,
                     },
                     {
