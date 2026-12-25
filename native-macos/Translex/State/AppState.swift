@@ -575,9 +575,26 @@ final class AppState: ObservableObject {
     }
 
     func restoreDocument(_ doc: DocumentItem) async {
-        try? await api?.restoreDocument(id: doc.id)
-        await refreshLibrary(silent: true)
-        showToast("已恢复文献")
+        do {
+            try await api?.restoreDocument(id: doc.id)
+            await refreshLibrary(silent: true)
+            showToast("已恢复文献")
+        } catch {
+            showToast("恢复失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// Permanently deletes a trashed document (DB cascade + physical PDF cleanup via backend).
+    /// Confirmation dialog is owned by the view layer so this method stays non-blocking and testable.
+    func permanentlyDeleteDocument(_ doc: DocumentItem) async {
+        do {
+            _ = try await api?.permanentlyDeleteDocument(id: doc.id)
+            closeTabs(forDocId: doc.id)
+            await refreshLibrary(silent: true)
+            showToast("已永久删除")
+        } catch {
+            showToast("删除失败：\(error.localizedDescription)")
+        }
     }
 
     func moveDocument(_ doc: DocumentItem, toFolder folderId: String?) async {

@@ -286,6 +286,10 @@ final class APIClient: @unchecked Sendable {
         _ = try await sendJSON("POST", "/api/documents/\(id)/restore")
     }
 
+    func permanentlyDeleteDocument(id: String) async throws -> [String: Any] {
+        try await sendJSON("DELETE", "/api/documents/\(id)/permanent")
+    }
+
     func confirmCompletion(docId: String) async throws {
         _ = try await sendJSON("POST", "/api/documents/\(docId)/confirm-completion", json: [:])
     }

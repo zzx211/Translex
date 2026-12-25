@@ -8,6 +8,7 @@ struct LibraryView: View {
     @State private var showCreateFolder = false
     @State private var newFolderName = ""
     @State private var detailDoc: DocumentItem?
+    @State private var pendingDeleteDoc: DocumentItem?
     @State private var isDropTarget = false
 
     var body: some View {
@@ -56,6 +57,16 @@ struct LibraryView: View {
         }
         .sheet(item: $detailDoc) { doc in
             DocumentDetailSheet(doc: doc, appState: appState)
+        }
+        .alert(item: $pendingDeleteDoc) { doc in
+            Alert(
+                title: Text("永久删除这篇文献？"),
+                message: Text("\(doc.displayTitle)\n\n此操作不可撤销，将同时删除本地原始 PDF、全部机器译文、人工修改记录和阅读记录。建议先确认已有备份。"),
+                primaryButton: .default(Text("永久删除")) {
+                    Task { await performPermanentDelete(doc) }
+                },
+                secondaryButton: .cancel(Text("取消"))
+            )
         }
     }
 
@@ -495,7 +506,7 @@ struct LibraryView: View {
             Text("最近阅读")
                 .frame(width: 112, alignment: .leading)
             Text("操作")
-                .frame(width: 54, alignment: .trailing)
+                .frame(width: appState.scope == .trash ? 144 : 54, alignment: .trailing)
         }
         .font(.system(size: 11, weight: .medium))
         .foregroundStyle(Brand.muted)
@@ -521,6 +532,7 @@ struct LibraryView: View {
                 onPause: { Task { await appState.pauseDocument(doc) } },
                 onTrash: { Task { await appState.trashDocument(doc) } },
                 onRestore: { Task { await appState.restoreDocument(doc) } },
+                onPermanentDelete: { pendingDeleteDoc = doc },
                 onDetail: { detailDoc = doc },
                 onMove: { folderId in Task { await appState.moveDocument(doc, toFolder: folderId) } }
             )
@@ -550,6 +562,12 @@ struct LibraryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.white)
+    }
+
+    private func performPermanentDelete(_ doc: DocumentItem) async {
+        await appState.permanentlyDeleteDocument(doc)
+        if selectedDocId == doc.id { selectedDocId = nil }
+        if detailDoc?.id == doc.id { detailDoc = nil }
     }
 
     private func pickAndUploadFromMain() async {
@@ -596,6 +614,7 @@ struct PaperRowView: View {
     let onPause: () -> Void
     let onTrash: () -> Void
     let onRestore: () -> Void
+    var onPermanentDelete: () -> Void = {}
     let onDetail: () -> Void
     let onMove: (String?) -> Void
 
@@ -630,7 +649,7 @@ struct PaperRowView: View {
                             .frame(width: 48)
                             .scaleEffect(x: 1, y: 0.65, anchor: .center)
                             .tint(Brand.blue)
-                    } else if doc.needsReview {
+                    } else if doc.needsReview && !isTrash {
                         Button(action: onConfirm) { GreyCapsule(text: "待确认") }
                             .buttonStyle(.plain)
                             .help("点击确认视为已完成（句级覆盖率低于 90%）")
@@ -651,59 +670,80 @@ struct PaperRowView: View {
                 .foregroundStyle(Brand.secondary)
                 .frame(width: 112, alignment: .leading)
 
-            HStack {
-                Spacer()
-                Menu {
-                    Button("在新标签页打开") { onOpen() }
-                    Button("文献详情") { onDetail() }
-                    Divider()
-                    // Page counts live inside the secondary menu (never in main status column outside progress).
-                    Text("已翻译 \(doc.completedPages)/\(doc.pageCount) 页")
-                    if doc.isPausedTask {
-                        Button("查看暂停原因…") {
-                            let a = NSAlert()
-                            a.messageText = "翻译暂停原因"
-                            a.informativeText = doc.pauseReasonText ?? "未提供具体原因"
-                            a.addButton(withTitle: "知道了")
-                            a.runModal()
-                        }
-                        Button("继续翻译") { onResume() }
-                    } else if doc.isTranslating {
-                        Button("暂停翻译") { onPause() }
-                    } else {
-                        Button("重试失败页 / 继续翻译") { onRetry() }
+            if isTrash {
+                HStack(spacing: 8) {
+                    Button {
+                        onRestore()
+                    } label: {
+                        Label("恢复", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .medium))
                     }
-                    if !isTrash && (doc.folderId != nil || !folders.isEmpty) {
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("从回收站恢复这篇文献")
+
+                    Button {
+                        onPermanentDelete()
+                    } label: {
+                        Text("彻底删除")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Brand.secondary)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("永久删除这篇文献（不可撤销）")
+                }
+                .frame(width: 144, alignment: .trailing)
+            } else {
+                HStack {
+                    Spacer()
+                    Menu {
+                        Button("在新标签页打开") { onOpen() }
+                        Button("文献详情") { onDetail() }
                         Divider()
-                        Menu("移动到文件夹") {
-                            Button("未分类（移出文件夹）") { onMove(nil) }
-                            ForEach(folders) { f in
-                                Button(f.name) { onMove(f.id) }
+                        // Page counts live inside the secondary menu (never in main status column outside progress).
+                        Text("已翻译 \(doc.completedPages)/\(doc.pageCount) 页")
+                        if doc.isPausedTask {
+                            Button("查看暂停原因…") {
+                                let a = NSAlert()
+                                a.messageText = "翻译暂停原因"
+                                a.informativeText = doc.pauseReasonText ?? "未提供具体原因"
+                                a.addButton(withTitle: "知道了")
+                                a.runModal()
+                            }
+                            Button("继续翻译") { onResume() }
+                        } else if doc.isTranslating {
+                            Button("暂停翻译") { onPause() }
+                        } else {
+                            Button("重试失败页 / 继续翻译") { onRetry() }
+                        }
+                        if doc.folderId != nil || !folders.isEmpty {
+                            Divider()
+                            Menu("移动到文件夹") {
+                                Button("未分类（移出文件夹）") { onMove(nil) }
+                                ForEach(folders) { f in
+                                    Button(f.name) { onMove(f.id) }
+                                }
                             }
                         }
-                    }
-                    if !isTrash {
                         Divider()
                         if doc.status == "needs_review" {
                             Button("确认视为已完成") { onConfirm() }
                         }
                         Button("移入回收站") { onTrash() }
-                    } else {
-                        Divider()
-                        Button("从回收站恢复") { onRestore() }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Brand.secondary)
+                            .frame(width: 28, height: 26)
+                            .contentShape(Rectangle())
                     }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Brand.secondary)
-                        .frame(width: 28, height: 26)
-                        .contentShape(Rectangle())
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
+                .frame(width: 54, alignment: .trailing)
             }
-            .frame(width: 54, alignment: .trailing)
         }
         .padding(.horizontal, 22)
         .frame(minHeight: 56)
@@ -712,11 +752,16 @@ struct PaperRowView: View {
             Rectangle().fill(Brand.border.opacity(0.6)).frame(height: 0.6).padding(.leading, 22)
         }
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { onOpen() }
+        .onTapGesture(count: 2) { if !isTrash { onOpen() } }
         .onTapGesture(count: 1) { onSelect() }
         .contextMenu {
-            Button("在新标签页打开") { onOpen() }
-            Button("文献详情") { onDetail() }
+            if isTrash {
+                Button("从回收站恢复") { onRestore() }
+                Button("永久删除…") { onPermanentDelete() }
+            } else {
+                Button("在新标签页打开") { onOpen() }
+                Button("文献详情") { onDetail() }
+            }
         }
     }
 }

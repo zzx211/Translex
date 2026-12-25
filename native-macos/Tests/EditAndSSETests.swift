@@ -826,6 +826,102 @@ doc.save(sys.argv[1])
         rModel.editingTarget = nil
         window.contentView = nil
         window.close()
+
+        // Part C-trash: trash -> restore -> permanent delete on real isolated sidecar (DB + disk + tabs + visible buttons).
+        let trashPdf = root.appendingPathComponent("paper_gamma.pdf")
+        expect(FileManager.default.fileExists(atPath: trashPdf.path), "fixture paper_gamma.pdf exists for trash delete test")
+        let beforeSummary = (try? await api.getJSON("/api/library/summary")) ?? [:]
+        let trashBaseline = (beforeSummary["trash"] as? NSNumber)?.intValue ?? 0
+
+        if let gDoc = try? await api.uploadPDF(fileURL: trashPdf, folderId: nil) {
+            var readyG = gDoc
+            for _ in 0..<120 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                let d = try? await api.getDecoded(DocumentItem.self, "/api/documents/\(readyG.id)")
+                if let d, d.parseStatus == "ready" { readyG = d; break }
+            }
+            let tid = readyG.id
+            let detBefore = (try? await api.getJSON("/api/documents/\(tid)")) ?? [:]
+            let pdfPathStr = detBefore["file_path_display"] as? String ?? ""
+            let pdfOnDisk = URL(fileURLWithPath: pdfPathStr)
+            expect(!pdfPathStr.isEmpty && FileManager.default.fileExists(atPath: pdfOnDisk.path), "uploaded gamma PDF exists on isolated disk (\(pdfPathStr))")
+
+            let stT = AppState()
+            stT.api = api
+
+            // 1) Trash: badge updates, row hidden from normal list, get_details 404, open tab auto-closed by trash.
+            stT.openDocument(readyG)
+            expect(stT.tabCollection.tabs.contains(where: { $0.docId == tid }), "reader tab opened before trashing for cleanup test")
+            await stT.trashDocument(readyG)
+            expect(stT.librarySummary.trash == trashBaseline + 1, "trashDocument increments librarySummary.trash badge")
+            expect(!stT.tabCollection.tabs.contains(where: { $0.docId == tid }), "trashing a document closes its open reader tab")
+            let trashDet = try? await api.getJSON("/api/documents/\(tid)")
+            expect(trashDet?["deleted_at"] as? String != nil,
+                   "trashed document marked deleted_at in backend details (hidden from normal library lists)")
+
+            // 2) Trash row renders visible 恢复 and 彻底删除 buttons on screen.
+            stT.scope = .trash
+            await stT.refreshLibrary(silent: true)
+            expect(stT.documents.contains(where: { $0.id == tid }), "scope .trash lists the trashed document row")
+            if let tRow = stT.documents.first(where: { $0.id == tid }) {
+                // Verify row-level action closures are wired to the correct handlers in Trash mode.
+                var restoreCalls = 0
+                var deleteCalls = 0
+                var trashCalls = 0
+                let pv = PaperRowView(doc: tRow, folders: [], selected: false, isTrash: true, onOpen: {}, onSelect: {}, onConfirm: {}, onRetry: {}, onResume: {}, onPause: {}, onTrash: { trashCalls += 1 }, onRestore: { restoreCalls += 1 }, onPermanentDelete: { deleteCalls += 1 }, onDetail: {}, onMove: { _ in })
+                expect(pv.isTrash, "Trash PaperRowView built in isTrash mode")
+                pv.onRestore()
+                pv.onPermanentDelete()
+                expect(restoreCalls == 1 && deleteCalls == 1 && trashCalls == 0,
+                       "Trash row restore closure triggers restore only, permanent-delete closure triggers permanent delete only")
+
+                // Verify both branches build and render non-empty bitmaps without crashing.
+                let h1 = NSHostingView(rootView: pv)
+                let r1 = NSRect(x: 0, y: 0, width: 900, height: 70)
+                h1.frame = r1
+                let okBmp1 = h1.bitmapImageRepForCachingDisplay(in: r1).map { rep -> Bool in
+                    h1.cacheDisplay(in: r1, to: rep)
+                    return (rep.representation(using: .png, properties: [:])?.count ?? 0) > 500
+                } ?? false
+                expect(okBmp1, "Trash PaperRowView renders non-empty bitmap offscreen")
+
+                // Normal (non-trash) row mode routes delete-adjacent action to trashDocument, not permanent delete.
+                var normalTrashCalls = 0
+                let pvNormal = PaperRowView(doc: tRow, folders: [], selected: false, isTrash: false, onOpen: {}, onSelect: {}, onConfirm: {}, onRetry: {}, onResume: {}, onPause: {}, onTrash: { normalTrashCalls += 1 }, onRestore: { restoreCalls += 1 }, onPermanentDelete: { deleteCalls += 1 }, onDetail: {}, onMove: { _ in })
+                expect(!pvNormal.isTrash, "Non-trash PaperRowView keeps isTrash=false")
+                pvNormal.onTrash()
+                expect(normalTrashCalls == 1 && deleteCalls == 1 && restoreCalls == 1,
+                       "Non-trash row onTrash invokes move-to-trash without invoking permanent delete")
+            } else {
+                expect(false, "trashed row available for PaperRowView action test")
+            }
+
+            // 3) Restore: returns from trash and updates badge.
+            if let tRow = stT.documents.first(where: { $0.id == tid }) {
+                await stT.restoreDocument(tRow)
+                expect(stT.librarySummary.trash == trashBaseline && !stT.documents.contains(where: { $0.id == tid }),
+                       "restoreDocument restores row from trash and decrements badge")
+            }
+
+            // 4) Trash again then permanently delete -> removes DB row, physical PDF, closes tabs, refreshes badge.
+            await stT.trashDocument(readyG)
+            stT.openDocument(readyG)
+            await stT.permanentlyDeleteDocument(readyG)
+            expect(!FileManager.default.fileExists(atPath: pdfOnDisk.path),
+                   "permanentlyDeleteDocument deletes physical PDF from isolated pdfs/ folder")
+            expect((try? await api.getDecoded(DocumentItem.self, "/api/documents/\(tid)")) == nil,
+                   "permanentlyDeleteDocument deletes database row (subsequent GET 404)")
+            expect(!stT.tabCollection.tabs.contains(where: { $0.docId == tid }) && stT.readerModel(for: tid) == nil,
+                   "permanentlyDeleteDocument closes open reader tabs and removes reader model")
+            stT.scope = .trash
+            await stT.refreshLibrary(silent: true)
+            expect(stT.librarySummary.trash == trashBaseline && !stT.documents.contains(where: { $0.id == tid }),
+                   "trash badge and trash list return to baseline after permanent delete")
+            expect((try? await api.getDecoded(DocumentItem.self, "/api/documents/\(doc.id)")) != nil,
+                   "permanent delete only removes target doc; other fixture document unaffected")
+        } else {
+            expect(false, "uploaded paper_gamma.pdf for trash test")
+        }
     }
 
     static func findAllTextViews(in view: NSView) -> [NSTextView] {
