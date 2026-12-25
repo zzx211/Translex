@@ -55,39 +55,7 @@ PRAGMA busy_timeout = 30000;
 
 ## 3. PDF 解析与跨页合并管线
 
-### 翻译工作流五阶段概览
-
-Translex 不把 PDF 粗暴抽成纯文本翻完再重新流式排版，而是把翻译绑定在**几何坐标与句子 ID** 上。完整管线图见 [pipeline.svg](readme-assets/pipeline.svg)。
-
-| 阶段 | 具体做法 | 为什么能保住「一一对应」与「不该翻的不翻」 |
-|---|---|---|
-| **1. 结构化版面解析** | PyMuPDF 两遍读取：识别页眉页脚、正文中位字号与栏间沟槽，双栏按「先左后右」排序；断词连字符还原、跨页断句合并（`sentence_page_refs` 记录各页片段）。块分类为正文、公式、参考文献、图注、列表等。 | 每句在解析时就有固定 `sentence_id`、精确行框与 **1:1 `alignment_groups`**——不是翻完再拿字符串相似度硬凑。 |
-| **2. 不可译项先行保护** | 整单元 `preserved`（公式、参考文献等，参考文献由 `preserve_references` 控制）不进模型；保护范围覆盖代码、URL、DOI、邮箱、LaTeX 与引用标签。普通数字留在自然语境送译，改为译后校验，避免塞满占位符破坏语法。 | 引用、DOI、URL、公式与参考文献不会被模型改写成破碎句子。 |
-| **3. 三条翻译路线，同一管线** | **OPUS-MT（默认）：** `segment_text_for_nmt` 把受保护字面量硬切出去，只把纯文本片段交给 CTranslate2 int8 在 CPU 上翻译（beam 1/2/4），译后原样拼回。**本地大模型（`llama_cpp`）：** PLaMo 走官方 PFML3 提示格式直连补全接口（`temperature=0`、紧凑 `max_tokens`、连字符清洗与字面量校验、默认 4 路并发）；Hy-MT3 走规则前缀缓存 + JSON 批次输出。**第三方 API：** OpenAI 兼容 `/v1/chat/completions`（`httpx`）。 | 三条路线互不污染 OCR 开关与常驻进程；切换由统一的释放规则显式管理。 |
-| **4. 译后强校验与分层重试** | 每批校验：① 受保护字面量/占位符恰好出现一次且无残留；② 数值一致（Decimal 归一化，兼容 `125万` ↔ `1,250,000`）；③ 化学式/型号代码原样保留；④ 确实译成中文（防英文原样退回）。只有坏句进入下一轮重试（拆小批 → 无 JSON 纯文本单句直译兜底）；坏输出绝不覆盖可用旧译文。 | 截断、幻觉、漏数值或英文冒充在进入页面前就被拦下。 |
-| **5. 原位回填与 CAS 人工锁** | 在 PDF 内容流上只删可译文字指令（`images=NONE, graphics=NONE`、`fill=False`），图片与矢量箭头像素级保留；中文按紧凑原行槽位二分适配字号、零重叠检查，按真实非空白绘制字符偏移算出 `translated_boxes`。入库同一事务重读 `is_manually_edited` 与 `revision`。 | 悬停高亮与画面像素严格一致，译文不压公式，后台重译永远不碰人工终稿。 |
-
-```text
-原文   : ... shown in Figure 1, respectively (Vaswani et al., 2017) [1] via https://arxiv.org/abs/1706.03762.
-LLM    : ... shown in Figure 1, respectively __AC0__ __AC1__ via __AC2__.   (OPUS-MT：字面量直接切出，只送正文片段)
-校验   : 占位符/字面量区间逐一原样还原 -> 0 遗漏，数值与 DOI 完整
-```
-
-`backend/app/services/pdf_parser.py`：
-
-1. 两遍读取（用 `load_page` 逐页读取并及时释放页面对象，从不渲染整页位图，内存占用低）：
-   - 第一遍对最多 30 个均匀采样页统计正文中位字号，以及页顶/页底短文本（≤2 行、≤140 字符）归一化模式（数字替换为 `#`）的出现频次，识别跨页重复页眉页脚。**多行正文段落绝不进入页眉页脚候选**。
-   - 第二遍逐块提取行与 span 字体信息，过滤严格页眉/页脚几何区内的重复模式、孤立页码与竖排侧标。
-2. 双栏排序：按块 x 坐标分布判断是否为双栏；若双栏则识别跨栏全宽分隔块（标题、摘要、跨栏图表），在相邻全宽块形成的水平带内先左栏自上而下、再右栏自上而下排序。
-3. 块分类与合并：标题、各级标题（编号/正则/字号与加粗启发）、图注（`Figure 1.`/`Table 2:` 带标点或较小字号短文本，避免把 `Table 2 reports...` 正文句误判成图注）、公式（公式字体特征或高数学符号密度短文本）、参考文献区（References/Bibliography 至 Appendix 之间或典型 `[n]` 带年份条目）、脚注（小字号底部）、列表项、普通段落。
-4. 段内断词与跨页合并：同段相邻块及跨页首正文块（前页尾部段落无句末终止符或以连字符/逗号/连词结尾、后页起始小写）合并为逻辑段落；断词连字符按词根与前缀规则去除（`transfor-` + `mer` → `transformer`），并记录连接符保证各页精确子片段可无损拼回完整句。
-5. 句子切分：先长度无关方式遮蔽 URL/DOI 中的点、`et al.`/`e.g.`/`Fig.` 等缩写点、人名单首字母点、小数点与省略号，再按句末标点与后续大写/编号边界扫描，并对句末 `[12]` 引用不拆分；超长句在分号/从句边界二次切分。参考文献、公式、标题等保持整单元。
-6. **原子持久化**：解析计算在后台线程完成后，通过一次数据库写事务同时写入页面、段落、句子、页引用、默认 1:1 `alignment_groups`、解析任务状态并创建翻译任务。解析中途应用退出不会留下半截页面数据，重启将 `parsing` 恢复为 `pending` 重新原子解析。
-7. **扫描页识别**：页面正文字符数 < 25 且含图片/大量矢量图形时标记该页 `failed`（明确错误说明）；若全篇平均字符 < 60 且 ≥80% 页面为图像页则标记整篇扫描版失败，不创建翻译任务、不生成任何假译文，原始 PDF 保留。
-
-## 4. 多路线模型层（OPUS-MT 机翻 · PLaMo / Hy-MT3 大模型 · 第三方 API）
-
-`model_manager.py` 负责模型与运行时全生命周期，`nmt_service.py` 负责默认机翻，`translator.py` 负责统一提示词/保护/校验与失败重试。
+整体管线如上方架构总览图所示：**结构化解析与行框绑定 → 不可译项先行保护 → 三路线模型推理（OPUS-MT / 本地大模型 / 第三方 API）→ 四道强校验与坏句分层重试 → 矢量内容流原位回填与 CAS 人工锁**。以下各节分别展开各阶段实现。
 
 ### 提供方选择与生命周期隔离
 
@@ -194,7 +162,7 @@ LLM    : ... shown in Figure 1, respectively __AC0__ __AC1__ via __AC2__.   (OPU
   - `_compute_group_boxes` 用非空白字符流偏移把每个绘制行映射回各 `group_id` 的字符区间（`group_ids` 中的 `g__rN` 多段键统一归并回规范 `g`），计算**该组在本行实际绘制的子行矩形**，因此 `translated_boxes[gid]` 精确到每个组画出来的中文子行（同行共享或用户拆分的不同组各有独立不重叠矩形）。
   - **合并式碰撞抛光**：定稿前对所有槽位单元两两检查实际绘制行框相交（高 ≥2 且宽 ≥3），若相交则把两个单元的 `group_ids`、`sentence_ids` 与不相交 `redact` 合并为一单并重新构建槽位，单元数严格递减保证有限步收敛到零重叠。共享物理行的引导句/后续句由“组补全”挂入同一 `group_ids`（原文与译文按各自字符段拆框）。跨页句在起始页与续页通过 `_slice_zh_for_page` 按各页源文本长度比例在中文标点附近无缝切分（`continuations` 生成 `cont-<sid>` 条目），起始页与续页悬停均可见完整译文。
   - **两遍精准擦除**：第一遍常规外扩 redact 擦除后，用 `rawdict` 扫描中心点仍落在目标擦除行内的幸存字符（MuPDF 对多重叠 quad 偶发漏删跨框上下标字形），按连续目标字符段成组、互不重叠矩形再擦一次。`is_email` 邮箱行识别覆盖 `{a, b}@domain` 花括号组合；`pres_line_set` 与表格区 `in_table_set`（数字密集行簇吸收紧邻表头/箭头行）作为保留孤岛不擦不画，表注/图注正常翻译；`_clean_zh_text` 与翻译入库双重剥离 C0/C1 控制字符（杜绝 `U+001A` 显示成方框）；`is_non_sentence_label` 把 `GAP Sigmoid Conv Conv` 等短技术表头自动保留原文，不再因“未翻译”误杀拖垮整页。
-- **缓存与失效**：几何使用**线程安全有界内存缓存**（`OrderedDict` + `RLock`，最多 16 页，键为 `parse_sig + _page_text_sig + LAYOUT_ENGINE_REV`），键中的文本签名覆盖 `final_translation/translation_status/custom_translation/标签译文`，任何正文编辑、标签修改、状态变化或版式引擎版本升级都会立即换键重算；所有入口（`get_page_meta`、`render_translated_page_image`、`_render_sync`、`schedule_ocr_for_page`、`_sync_vector_labels_to_db`）通过传入/命中同一 `geom` 把原先单次请求 7–8 次的几何重复计算降为最多 1 次。`_render_sync` 在 `_RENDER_SEMAPHORE(2)` 内做双检磁盘缓存并在锁内读取 `psig` 保证文件名与字节内容严格一致。成品译文页 JPEG 按 `_page_text_sig` + `dpi` 缓存到 `cache/translated_pages/`；首次请求若存在未译标签则后台调度标签翻译；仅当当前激活路线的 OCR 开关开启且组件就绪时（`effective_ocr_policy()` 计算 `ocr_needed`）才后台调度位图 OCR 识别，完成后广播 `page.layout_updated` SSE。
+- **缓存与失效**：几何使用**线程安全有界内存缓存**（`OrderedDict` + `RLock`，最多 16 页，键为 `parse_sig + _page_text_sig + LAYOUT_ENGINE_REV`），键中的文本签名覆盖 `final_translation/translation_status/custom_translation/标签译文`，任何正文编辑、标签修改、状态变化或版式引擎版本号变化都会立即换键重算；所有入口（`get_page_meta`、`render_translated_page_image`、`_render_sync`、`schedule_ocr_for_page`、`_sync_vector_labels_to_db`）通过传入/命中同一 `geom` 把原先单次请求 7–8 次的几何重复计算降为最多 1 次。`_render_sync` 在 `_RENDER_SEMAPHORE(2)` 内做双检磁盘缓存并在锁内读取 `psig` 保证文件名与字节内容严格一致。成品译文页 JPEG 按 `_page_text_sig` + `dpi` 缓存到 `cache/translated_pages/`；首次请求若存在未译标签则后台调度标签翻译；仅当当前激活路线的 OCR 开关开启且组件就绪时（`effective_ocr_policy()` 计算 `ocr_needed`）才后台调度位图 OCR 识别，完成后广播 `page.layout_updated` SSE。
 - **版式对照双页 PDF**：`GET /api/documents/{id}/export/layout-pdf` → `build_dual_layout_pdf` 为每页新建宽 `w*2+28`、高 `h` 的横版页，左 `show_pdf_page` 嵌入原页，右嵌入经 `_apply_translations_to_page` 处理的译文页，使用户下载的 PDF 与阅读器效果一致。
 
 ## 7. 阅读器架构：浏览器双页对照与原生 PDFKit 矢量双页
@@ -230,7 +198,7 @@ LLM    : ... shown in Figure 1, respectively __AC0__ __AC1__ via __AC2__.   (OPU
 - **矢量双页 PDFKit 渲染**：原生左页直接打开后端 `/api/documents/{id}/file` 下载的原始 PDF 本地缓存并用 `PDFDocument` 绘制；右页使用 `/api/documents/{id}/translated-vector-pdf?mode=preview`（先行返回）与 `mode=full` 生成的**单页等尺寸矢量译文 PDF**，修改句子后通过单页接口 `fetchTranslatedVectorPagePDF` 做局部页面替换（`pageOverrides`），不整体替换 `PDFDocument`、不触发整窗重排跳滚动。两侧在单一 `NSScrollView` 内连续纵向滚动，采用当前可见页 ±3 页窗口化挂载。
 - **侧车查找与复用规则（为什么有时看到 `.venv` 进程）**：原生 `SidecarManager` 启动顺序为——
   1. 根据指针文件或环境变量确定目标 `data_dir`，查看该目录 `instance-info.json`；若其中记录的 PID/端口存活、健康检查通过且 `/api/documents/{id}/translated-vector-pdf` 存在，**直接复用该运行中的后端侧车**（记 `ownsProcess=false`，原生 App 退出时**不杀死**这个外部侧车）。
-  2. 若旧侧车缺少原生矢量端点且属于本应用进程，则先优雅 SIGTERM 重启升级再接管；没有健康实例时拉起自己的子进程并负责退出停机。
+  2. 若旧侧车缺少原生矢量端点且属于本应用进程，则先优雅 SIGTERM 重启后接管；没有健康实例时拉起自己的子进程并负责退出停机。
   3. 拉起新子进程时的代码与 Python 选择：优先使用 `.app` 内嵌的 `Contents/Resources/backend` 与 `Contents/Resources/runtime/python/bin/python3`（内嵌运行时不依赖用户机器上的 Python）；若是非内嵌构建（如 `build/Translex.app`），向上最多 7 层查找 `backend/app/asgi.py`，Python 依次回退到环境变量 `TRANSLEX_PYTHON` 或 `<仓库根>/.venv/bin/python`。**因此只要同一数据目录已有一个由终端/浏览器启动的 `.venv` 侧车在跑，原生 App 也会复用它而不是另起内嵌 Python**——需要强制全部用最新内嵌运行时，先停掉旧侧车再启动原生 App。
 
 ## 8. 备份、恢复与数据目录迁移

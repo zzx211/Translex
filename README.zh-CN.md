@@ -21,13 +21,13 @@
 </p>
 
 <p align="center">
-  <a href="#为什么选择-translex">为什么选择</a> ·
-  <a href="#核心特性">核心特性</a> ·
+  <a href="#为什么选择-translex">为什么</a> ·
+  <a href="#两种客户端一览">客户端</a> ·
+  <a href="#核心特性">特性</a> ·
   <a href="#界面截图">截图</a> ·
-  <a href="#工作流原理简述">工作流原理</a> ·
+  <a href="#工作流原理">工作流</a> ·
   <a href="#快速开始">快速开始</a> ·
-  <a href="#第三方模型-api">第三方 API</a> ·
-  <a href="#测试">测试</a> ·
+  <a href="#使用设置与第三方-api">使用与设置</a> ·
   <a href="#隐私与许可证">许可证</a>
 </p>
 
@@ -55,7 +55,7 @@
 | 设置页 | **完全一致的 6 栏目**（Intel 为 5 栏） | **完全一致的 6 栏目**（Intel 为 5 栏） |
 | 支持矩阵 | **Apple Silicon**：全功能 · **Intel**：仅机翻 + 第三方 API（无 llama/OCR 字样） | 路线一致；通过同一个位置指针共享数据目录 |
 
-两端共用同一引擎与数据库，并可**共用同一数据目录下已在运行的后端侧车**（详见 [安装说明](docs/INSTALL.md)）。
+两端共用同一引擎与数据库，并且可以共用同一数据目录下已在运行的后端侧车。
 
 ---
 
@@ -113,35 +113,30 @@
 
 ---
 
-## 工作流原理（简述）
+## 工作流原理
 
 <p align="center">
   <img src="docs/readme-assets/pipeline.svg" alt="Translex 翻译工作流" width="100%" />
 </p>
 
-Translex 把翻译绑定在**几何坐标与固定句子 ID** 上，而不是抽文本重排：**结构化解析绑定 `sentence_id` → 不可译项先行保护 → 三路线翻译（OPUS-MT / 本地大模型 / 第三方 API）→ 四道强校验只重试坏句 → 矢量内容流原位回填 + CAS 人工锁**。
+Translex 把翻译绑定在**几何坐标与固定 `sentence_id`** 上：**版面解析与行框绑定 → 不可译项先行保护 → 三路线模型推理（OPUS-MT / 本地大模型 / 第三方 API）→ 四道强校验只重试坏句 → 矢量 PDF 原位回填 + CAS 人工锁**。
 
-完整的五阶段对照表、占位保护小例子与模块细节：**[翻译工作流五阶段概览](docs/ARCHITECTURE.md#翻译工作流五阶段概览)** · **[项目目录结构](docs/ARCHITECTURE.md#10-项目目录结构开源软件分发内容)**
+解析、模型层、校验、版式引擎与数据库设计细节见：[架构说明](docs/ARCHITECTURE.md)。
 
 ---
 
 ## 快速开始
 
-> **从旧版本升级注意**：默认路线已改为 OPUS-MT、词库已删除（CSV 自动备份到 `backups/`）、设置统一为 6 栏、OCR 默认全关。升级前请先读 **[从旧版本升级注意](docs/INSTALL.md#从旧版本升级注意)**。
+**环境要求**：macOS 14+；浏览器源码运行需 Python 3.12+ 与 Node.js ≥ 20；内嵌运行时的原生 App **零预装要求**（无需装 Python/后端/数据库）。
 
-**环境要求**：macOS 14+；浏览器源码运行需 Python 3.12+ 与 Node.js ≥ 20；内嵌运行时的原生 App 对终端用户**零预装要求**（无需装 Python/后端/数据库）。
-
-**方式 A —— 原生 macOS 应用（构建内嵌运行时轻量包）：**
+**原生 macOS 应用 —— 构建内嵌运行时轻量包：**
 
 ```bash
 # Apple Silicon（输出：native-macos/dist/Translex.app）
 ./native-macos/scripts/build_app.sh --bundle-runtime --out dist
-# 或用 Xcode 打开 native-macos/Translex.xcodeproj 运行（开发包使用仓库 .venv）
 ```
 
-DMG 生成、Intel 交叉构建、签名公证，以及拷到其他 Mac 时的 `xattr -dr com.apple.quarantine` 步骤：**[原生安装包构建与跨机运行](docs/INSTALL.md#原生安装包构建dmg-打包与跨机运行)**。
-
-**方式 B —— 浏览器版（macOS）：**
+**浏览器版（macOS）：**
 
 ```bash
 ./start.sh                 # 前台启动：自动装依赖构建并打开 http://127.0.0.1:8787
@@ -149,37 +144,23 @@ DMG 生成、Intel 交叉构建、签名公证，以及拷到其他 Mac 时的 `
 ./stop.sh                  # 安全停止
 ```
 
-也可在访达双击 `start.command` / `stop.command`。详细步骤与排错见 [安装说明](docs/INSTALL.md) · [使用手册](docs/USER_GUIDE.md)。
+**模型与国内镜像一览**：默认 OPUS-MT（约 80 MB，hf-mirror 优先）；llama 默认型号 PLaMo 3 0.8B（约 0.57 GB）；可选 Hy-MT3、第三方 API 或按需 GLM-OCR（默认全关，仅非 Intel）。权重绝不进 Git，全部走国内优先镜像并做固定 SHA-256 校验。
 
-### 模型与国内镜像（摘要）
-
-- **默认机翻**：OPUS-MT CT2 int8（约 80 MB，Apache-2.0，hf-mirror 优先）；**llama 默认型号**：PLaMo 3 0.8B Q4_K_M（约 0.57 GB，PLaMo 社区许可证，ModelScope → hf-mirror → HF）。可选 Hy-MT3 1.8B、第三方 API、按需 GLM-OCR（约 1.43 GB，默认关闭，仅非 Intel）。
-- 模型权重**绝不进 Git**，全部按固定 SHA-256 校验下载到 `<数据目录>/models/` 与 `runtime/`。
-- 完整模型规格、许可证与手动放入复用目录树：**[模型规格与存储目录](docs/INSTALL.md#模型规格许可证与存储目录)** · [第三方许可证](docs/THIRD_PARTY_LICENSES.md)。
+原生打包 DMG、签名公证、数据目录规则与模型规格/存放目录详见：[安装说明](docs/INSTALL.md)。
 
 ---
 
-## 设置与交互（概览）
+## 使用、设置与第三方 API
 
-原生与浏览器设置共用完全一致的 **6 个栏目**（顺序与标题相同）：**本地机翻、本地大模型（仅非 Intel）、第三方 API、翻译偏好、数据与存储、高级**。
-每条路线有**各自独立**的 OCR 开关（位于折叠的「高级设置」里）。切换提供方时若产生闲置进程，弹出统一的释放弹窗（**取消 / 保留运行并切换 / 释放并切换**），选择保留运行时后端与机翻下载也不会误杀进程。
-
-- 各栏目字段、释放弹窗细则：**[设置说明](docs/USER_GUIDE.md#三设置settings)** · [模型文件存放位置](docs/USER_GUIDE.md#模型文件存放位置与查找规则)
-- 悬停、缩放、快捷键、回收站永久删除与灰色状态规则：**[快捷键与交互速查](docs/USER_GUIDE.md#浏览器快捷键与交互速查)** · [文献库与回收站](docs/USER_GUIDE.md#4-文献操作详情与回收站)
-
----
-
-## 第三方模型 API
+- **文献库与阅读**：文件夹归类、自动论文名；悬停看译文、点击编辑；点 **退出编辑模式** 后左页可框选复制原文、点击 PDF 超链接；回收站支持恢复与确认后永久删除。
+- **设置（两端一致的 6 栏目，Intel 为 5 栏）**：**本地机翻、本地大模型（仅非 Intel）、第三方 API、翻译偏好、数据与存储、高级**。各路线 OCR 开关在各自折叠的 **高级设置** 内**互相独立**。切换提供方若有闲置进程会弹出释放弹窗（**取消 / 保留运行并切换 / 释放并切换**），自行决定是否停止不再使用的模型进程。
+- **第三方 OpenAI 兼容 API**：在「第三方 API」页填好地址/模型/密钥后点 **保存并启用**（密钥只存本机 SQLite、不回显明文）；**检测连接并获取模型** 只测连通与拉取模型列表，**不改变当前提供方**。
 
 <p align="center">
   <img src="docs/readme-assets/third-party-api.jpg" alt="第三方 API 设置" width="80%" />
 </p>
 
-1. 打开 **设置 → 第三方 API**，填写 **Base URL**、**模型名称**、**API Key**（只存本机 SQLite，不回显明文）。
-2. 点 **保存并启用** 切到第三方（自动停本地 llama）；或先点 **检测连接并获取模型** 测试连通（**不改变当前提供方**）。
-3. 点 **真实翻译自检** 看真实译文。切回本地点 **本地机翻 → 设为默认机翻** 或 **本地大模型 → 改用本地大模型**。
-
-密钥清除、安全约束与终端 `curl` 连通测试命令：**[第三方 API 接入与排查](docs/USER_GUIDE.md#第三方-api-接入与排查)**。
+界面操作步骤、快捷键表、回收站细则与各栏目设置说明见：[使用手册](docs/USER_GUIDE.md)。
 
 ---
 
@@ -192,27 +173,12 @@ npm test                # 后端 + 前端测试一起跑
 npm run test:native     # Swift 全套测试与隔离侧车 E2E（native-macos/Tests）
 ```
 
-所有测试使用**独立临时数据目录**与 mock/脚本模型提供方，不碰真实文献库也不下载大模型。原生 Swift 测试需要 Xcode/命令行工具及仓库 `.venv`。历史旧浏览器 E2E 脚本**不包含在开源软件分发中**。前端类型检查与构建用 `npm run build`。
-
----
-
-## 目录概览（开源软件内容）
-
-```text
-backend/        # FastAPI 后端引擎与 pytest 测试
-frontend/       # React 浏览器前端与 Vitest 测试
-native-macos/   # 纯原生 SwiftUI + PDFKit 客户端、构建脚本与原生测试
-scripts/        # 启停、doctor 自检、dev 联调与字体子集生成脚本
-docs/           # 用户手册、安装指南、架构说明、第三方许可证与配图
-package.json    # 根目录快捷命令（含 start.sh / start.command 启动器）
-```
-
-各子目录详细模块职责见 **[项目目录结构](docs/ARCHITECTURE.md#10-项目目录结构开源软件分发内容)**。
+所有测试使用**独立临时数据目录**与 mock/脚本模型提供方，不碰真实文献库也不下载大模型。原生 Swift 测试需要 Xcode/命令行工具及仓库 `.venv`。前端类型检查与生产构建用 `npm run build`。
 
 ---
 
 ## 隐私与许可证
 
-- **本地数据**：PDF、SQLite、模型与备份全部保存在当前数据目录（指针 `~/.academic-translator/data-location.json`，默认 `~/Library/Application Support/AcademicTranslator`，迁移后随指针）。备份与校验迁移在 **设置 → 数据与存储**，旧目录默认保留、绝不硬删。
-- **网络边界**：纯本地路线绝不上传文本（`llama-server` 只绑 `127.0.0.1` 随机密钥）；**第三方 API** 会把保护后的句子文本发给你配置的接口。第三方 API Key **只存本机 SQLite**。
-- **开源许可证**：[AGPL-3.0](LICENSE)（Copyright (c) 2026 zzx211；PyMuPDF 为 AGPL-3.0/商业双许可）。模型权重遵循各自许可证（OPUS-MT/Hy-MT3 Apache-2.0、GLM-OCR MIT、**PLaMo 3 为 PLaMo 社区许可证**）。内嵌 `cjk_fast_base.ttf` 由 macOS STHeiti 预子集化生成，商业分发二进制前请确认字体授权。完整清单：**[第三方许可证](docs/THIRD_PARTY_LICENSES.md)**。
+- **本地数据**：PDF、SQLite、模型与备份全部保存在当前数据目录（指针 `~/.academic-translator/data-location.json`）。备份与校验迁移在 **设置 → 数据与存储** 操作，旧目录默认保留、绝不硬删。
+- **网络与密钥**：纯本地路线不上传文本；**第三方 API** 会把带保护的句子文本发给你配置的接口。第三方 API Key **只存本机 SQLite**。
+- **许可证**：[AGPL-3.0](LICENSE)（Copyright (c) 2026 zzx211；PyMuPDF 为 AGPL-3.0/商业双许可）。模型权重与内嵌中文字体各自许可证说明见：[第三方许可证](docs/THIRD_PARTY_LICENSES.md)。
