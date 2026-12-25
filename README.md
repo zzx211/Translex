@@ -5,176 +5,149 @@
 <h1 align="center">Translex</h1>
 
 <p align="center">
-  <strong>本地优先的学术双语阅读 —— 原生 PDFKit 极速体验或浏览器随开随用，每页、每句一一对应。</strong><br/>
-  <sub>OPUS-MT 极速本地机翻 · PLaMo 3 / Hy-MT3 大模型 · 第三方 OpenAI 接口 · 可选按需 OCR · 版式与公式引用保留</sub>
+  <strong>本地优先的学术双语阅读与校订 —— 每页一一对应，每句一一对应。</strong><br/>
+  <sub>免费开源 · Mac 原生客户端下载即用 · 本地机翻默认零配置 · 公式与引用原样保留</sub>
 </p>
 
 <p align="center">
-  <img alt="macOS · arm64 &amp; x86_64" src="docs/readme-assets/badge-platform.svg" height="22" />&nbsp;
-  <img alt="React 18 · TypeScript" src="docs/readme-assets/badge-frontend.svg" height="22" />&nbsp;
+  <img alt="macOS · Apple Silicon &amp; Intel" src="docs/readme-assets/badge-platform.svg" height="22" />&nbsp;
   <img alt="Local-first" src="docs/readme-assets/badge-local.svg" height="22" />&nbsp;
-  <img alt="OPUS-MT · PLaMo · Hy-MT3" src="docs/readme-assets/badge-models.svg" height="22" />
+  <img alt="OPUS-MT · PLaMo · Hy-MT3" src="docs/readme-assets/badge-models.svg" height="22" />&nbsp;
+  <img alt="AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" height="22" />
 </p>
 
 <p align="center">
-  <a href="#为什么选择-translex">为什么</a> ·
-  <a href="#两种客户端一览">客户端</a> ·
-  <a href="#核心特性">特性</a> ·
-  <a href="#界面截图">截图</a> ·
-  <a href="#工作流原理">工作流</a> ·
+  <a href="#我们的优势">我们的优势</a> ·
+  <a href="#细节展示">细节展示</a> ·
   <a href="#快速开始">快速开始</a> ·
-  <a href="#使用设置与第三方-api">使用与设置</a> ·
-  <a href="#隐私与许可证">许可证</a>
+  <a href="#使用与设置">使用与设置</a> ·
+  <a href="#隐私与许可证">隐私与许可证</a>
 </p>
 
 <p align="center">
-  <img src="docs/readme-assets/reader-bilingual.jpg" alt="Translex 双语阅读器" width="96%" />
+  <img src="docs/readme-assets/translex-demo.gif" alt="Translex 原生客户端完整流程演示：从文献库打开论文、翻页对照、句级对应、修改译文到导出" width="96%" />
+</p>
+
+<p align="center">
+  <sub><em>Translex</em> 取自 <em>Trans</em>（跨越、转换）与 <em>Lex</em>（文字、词根），寓意跨越语言而不失学术本意——定位为本地优先、逐页逐句精准对应的学术双语阅读与校订工具。</sub><br/>
+  <a href="https://github.com/zzx211/Translex/releases/latest"><strong>下载 Mac 安装包</strong></a> &nbsp;·&nbsp; <a href="#快速开始">快速开始</a>
 </p>
 
 ---
 
-## 为什么选择 Translex
+## 我们的优势
 
-- **默认够快，想要更好随时切。** 默认走 **OPUS-MT（CTranslate2 int8）** 机翻——约 80 MB、纯 CPU、**不需要启动 `llama-server`**。想更润色可一键切到 `llama.cpp` 上的 **PLaMo 3 0.8B** / **Hy-MT3 1.8B**，或任意 **OpenAI 兼容第三方 API**。
-- **每页一一对应，每句一一对应。** 左页第 `N` 页对右页第 `N` 页连续滚动；鼠标**悬停不用点**即按固定 `sentence_id` 与行框在两侧精确高亮并浮出译文。
-- **不该翻的一个字不动。** 公式、编号、引用、DOI、URL、代码和参考文献在进模型前保护，并以矢量内容原样保留——绝不画白块、绝不重新流式乱排。
-- **你的修改永远是终稿。** 自动保存、撤销、历史回退、合并/拆分、非阻塞重译，`is_manually_edited + revision` 事务 CAS 锁保证后台任务**永远不覆盖人工终稿**。
+1. **完全本地化路线，免费开源，下载即用。** 默认走 OPUS-MT 本地机翻，纯 CPU 离线推理、无需启动大模型服务；想换更好的表达可随时切本地大模型（PLaMo 3、Hy-MT3）或第三方 API。代码以 AGPL-3.0 开源，Mac 原生安装包内嵌轻量运行环境，**不需要自己装 Python、数据库或后端**，下载拖进应用程序双击即用。
+2. **简洁干净的界面。** 大面积留白与浅灰底、单一品牌蓝强调色、文件夹与文献清晰分区，列表状态统一用安静的灰色胶囊，不弹刺眼红字；阅读页只有纯粹的双语对照版面。
+3. **Mac 原生应用，调用系统底层 PDFKit，加载极快。** 原生客户端用 SwiftUI + PDFKit 直接渲染矢量页面，不是网页套壳，也不把 PDF 栅格化成图片；已打开文献的标签常驻挂载，切标签不重新加载。本机实测数据如下（MacBook Air，15 页 / 307 句已译完论文，Release 构建）：
 
----
+   | 实测项目 | 实测结果 |
+   |---|---|
+   | PDFKit 打开本地原始 PDF 文件 | 中位 **0.37 ms**（首页 2× 矢量绘制中位 **1.04 ms**） |
+   | 全新启动 App 后首次双击打开到首屏双语矢量页就绪 | 中位 **0.80 s**（3 次实测 1.03 s / 0.80 s / 0.80 s） |
+   | 关闭标签后重新打开（新建阅读视图、热缓存） | 中位 **0.28 s**（4 次实测 0.25–0.29 s） |
+   | 演示实录中再次双击打开的热缓存耗时 | **270 ms** |
+   | 已打开的标签之间来回切换 | **常驻挂载，零 PDF 重载即时切换** |
 
-## 两种客户端一览
-
-| | **原生 macOS 应用**（`native-macos/`） | **浏览器版**（`./start.sh`） |
-|---|---|---|
-| 技术栈与渲染 | SwiftUI + AppKit + PDFKit 矢量双页；多文献标签栏 | React 18 + TypeScript + Tailwind；原页图像 + 定位文字层 |
-| 安装 | 内嵌 Python 3.12 的轻量 `.app` / `.dmg`——**用户零依赖双击即用** | `./start.sh` 自动准备 `.venv` 与前端（国内 PyPI 镜像优先） |
-| 设置页 | **完全一致的 6 栏目**（Intel 为 5 栏） | **完全一致的 6 栏目**（Intel 为 5 栏） |
-| 支持矩阵 | **Apple Silicon**：全功能 · **Intel**：仅机翻 + 第三方 API（无 llama/OCR 字样） | 路线一致；通过同一个位置指针共享数据目录 |
-
-两端共用同一引擎与数据库，并且可以共用同一数据目录下已在运行的后端侧车。
-
----
-
-## 核心特性
-
-| # | 特性 | 一句话说明 |
-|---|---|---|
-| 1 | **默认本地与隐私** | OPUS-MT 进程内 CPU 推理；可选 llama 严格监听 `127.0.0.1` 带随机密钥；国内镜像优先 + 固定 SHA-256。 |
-| 2 | **每页对应与缩放** | 等宽并排连续滚动；从鼠标位置缩放（捏合 / `⌘`+滚轮 / 按钮）。 |
-| 3 | **每句对应与悬停** | 1:1 对齐组 + 行框；悬停预览、点击编辑、跨页句分段追踪。 |
-| 4 | **校订与回退** | 自动保存、撤销、历史恢复、恢复机翻、拆分合并、不阻塞重译。 |
-| 5 | **公式引用保留** | 整单元保留 + 字面量保护 + 原位删改岛（只删可译文字指令）。 |
-| 6 | **图内文字翻译** | 矢量标签全路线直翻免 OCR；可选 GLM-OCR 默认全关、各路线独立开关。 |
-| 7 | **文献库与回收站** | 文件夹归类、自动论文名、筛选、撤销，原生回收站行内直接「恢复 / 彻底删除」。 |
-| 8 | **第三方 API** | 独立「第三方 API」设置页；探测不改提供方，启用自动释放本地 llama。 |
-| 9 | **安静灰色状态** | 覆盖率 `≥90%` 灰色「已完成」、`<90%` 灰色「待确认」；原因在「高级」、页数在 `⋯` 菜单。 |
-| 10 | **多格式导出** | 中英对照/纯中/纯英 PDF、版式双页 PDF、Word、Markdown，含人工修改。 |
+   页面加载与模型推理完全解耦，翻页和缩放不吃翻译算力。
+4. **不仅同页对应，还同句对应。** 左页第 N 页与右页第 N 页并排连续滚动，像看普通 PDF 一样直接上下翻；鼠标停在**任意一句原文**上不用点击，左侧原句与右侧译文句同时亮起蓝框并浮出译文卡片；按住 ⌘/Ctrl 滚轮或触控板捏合可从鼠标处放大局部细看。
+5. **支持手动修改，可复原，可追溯。** 点击句子弹出编辑卡片，点「保存」（或 ⌘S）自动关窗并刷新右侧译文；提供**撤销、历史版本一键恢复、恢复机翻、合并/拆分与重译**。你手动改过的句子会被单独保护，后台翻译和普通重译都不会偷偷覆盖它。
+6. **图片也能翻译，并一一对应保留图原貌。** 图中原生矢量文字标签不依赖 OCR 就能直接原位翻成中文；需要识别位图图片里的文字时，可在对应路线的「高级设置」里按需开启图内文字识别（默认关闭、各路线互不影响，Apple Silicon 版提供）。图框、箭头、布局与配色原样保留，公式、引用编号、URL、DOI 和参考文献默认也不动。
+7. **支持多种形式导出。** 中英对照 PDF（重排版）、纯中文 PDF、纯英文 PDF、版式对照双页 PDF（左原页 + 右译文）、Word 文档（`.docx`）和 Markdown（`.md`）六种格式，生成后弹出系统保存框即可保存，且包含你的全部人工修改。
 
 ---
 
-## 界面截图
+## 细节展示
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/readme-assets/sentence-hover.jpg" width="100%" alt="句级悬停" />
-      <br/><sub><b>每句一一对应</b>——左右行框高亮联动 + 译文浮窗</sub>
+      <img src="docs/readme-assets/sentence-hover.jpg" width="100%" alt="每句一一对应" />
+      <br/><sub><b>每句一一对应</b>——悬停原句，两侧行框同步高亮并浮出译文</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/readme-assets/formula-preservation.jpg" width="100%" alt="公式保留" />
-      <br/><sub><b>公式原样保留</b>——公式原位像素级一致</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/readme-assets/figure-translation.jpg" width="100%" alt="图内翻译" />
-      <br/><sub><b>图内标签原位翻译</b>——箭头框线原样不动</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/readme-assets/library.jpg" width="100%" alt="文献库" />
-      <br/><sub><b>智能文献库</b>——文件夹归类、真实论文名、安静状态</sub>
+      <img src="docs/readme-assets/formula-preservation.jpg" width="100%" alt="公式原样保留" />
+      <br/><sub><b>公式原样保留</b>——公式不送模型改写，原位保持原格式</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="native-macos/docs/screenshots/native-reader-multitab.jpg" width="100%" alt="原生阅读器" />
-      <br/><sub><b>原生 PDFKit 多标签阅读</b>——矢量双页、快速切换</sub>
+      <img src="docs/readme-assets/figure-translation.jpg" width="100%" alt="图内文字原位翻译" />
+      <br/><sub><b>图内文字翻译</b>——标签在图框内原位翻译，框线与布局不动</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/readme-assets/edit-popover.jpg" width="100%" alt="编辑弹窗" />
-      <br/><sub><b>行内校订</b>——撤销、历史、重译、拆分合并</sub>
+      <img src="docs/readme-assets/citation-preservation.jpg" width="100%" alt="引用与参考文献保留" />
+      <br/><sub><b>引用与参考文献保留</b>——引用编号与文末文献默认留原文</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/readme-assets/library.jpg" width="100%" alt="文献库归类" />
+      <br/><sub><b>文献库归类</b>——文件夹分组、自动显示论文名、安静状态标签</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/readme-assets/history-modal.jpg" width="100%" alt="修改历史回退" />
+      <br/><sub><b>修改可回溯</b>——每次人工修改留有历史，可一键恢复旧版本</sub>
     </td>
   </tr>
 </table>
 
----
-
-## 工作流原理
+### 翻译工作流
 
 <p align="center">
   <img src="docs/readme-assets/pipeline.svg" alt="Translex 翻译工作流" width="100%" />
 </p>
 
-Translex 把翻译绑定在**几何坐标与固定 `sentence_id`** 上：**版面解析与行框绑定 → 不可译项先行保护 → 三路线模型推理（OPUS-MT / 本地大模型 / 第三方 API）→ 四道强校验只重试坏句 → 矢量 PDF 原位回填 + CAS 人工锁**。
+Translex 不把整页当图片硬翻，而是把翻译绑定在**原页面的句子与几何坐标**上：
 
-解析、模型层、校验、版式引擎与数据库设计细节见：[架构说明](docs/ARCHITECTURE.md)。
+1. **解析与定位**：解析原 PDF 的文字块、句子与行级坐标框，建立左右页逐句对应关系，把每句译文放进它自己的位置。
+2. **保护不该翻译的内容**：公式、LaTeX、引用编号、URL、DOI、代码与变量在进入模型前先做保护标记；参考文献列表默认整条保留原文；纯矢量图内文字标签单独抽取翻译。
+3. **按所选路线推理**：按你当前选择的路线翻译——默认 OPUS-MT 本地机翻（快、零显存占用），或本地大模型（PLaMo 3 / Hy-MT3），或第三方 OpenAI 兼容接口。需要识别位图图片文字时，仅在该路线开启了图内识别的分支上调用 OCR。
+4. **校验与矢量回填**：自动检查漏翻、异常重复或保护符丢失，只对出问题的句子补译重试；最后按原坐标把译文写回**矢量 PDF 版式**（绝不贴白块遮盖），并对人工修改过的句子加保护锁，保证手动终稿不被后台任务覆盖。
+
+完整的解析、保护、版式与数据层设计见技术向文档：[架构说明](docs/ARCHITECTURE.md)。
 
 ---
 
 ## 快速开始
 
-**环境要求**：macOS 14+；浏览器源码运行需 Python 3.12+ 与 Node.js ≥ 20；内嵌运行时的原生 App **零预装要求**（无需装 Python/后端/数据库）。
+### 方式一：直接下载 Mac 客户端（推荐，普通用户首选）
 
-**原生 macOS 应用 —— 构建内嵌运行时轻量包：**
+1. 打开 [GitHub Releases 最新版](https://github.com/zzx211/Translex/releases/latest)：
+   - **Apple Silicon（M 系列芯片）**：下载 `Translex-v...-AppleSilicon.dmg`，支持本地机翻、本地大模型、第三方 API 及可选图内识别。
+   - **Intel 芯片**：下载 `Translex-v...-Intel.dmg`，支持本地机翻与第三方 API。
+2. 打开 `.dmg`，把 **Translex** 拖进「应用程序」文件夹；首次启动若提示无法确认开发者，在访达中右键图标选「打开」即可。
+3. 打开后直接把 PDF 拖进窗口即可开始读译；默认使用本地机翻，模型在首次翻译时自动下载，全程无需任何命令行操作。
+
+### 方式二：从源码启动浏览器版
+
+macOS 上装有 Python 3.12+ 与 Node.js 20+ 时，在仓库根目录执行：
 
 ```bash
-# Apple Silicon（输出：native-macos/dist/Translex.app）
-./native-macos/scripts/build_app.sh --bundle-runtime --out dist
+./start.sh        # 自动准备依赖、构建前端并打开 http://127.0.0.1:8787
+./stop.sh         # 停止服务
 ```
 
-**浏览器版（macOS）：**
-
-```bash
-./start.sh                 # 前台启动：自动装依赖构建并打开 http://127.0.0.1:8787
-./start.sh --daemon --no-browser
-./stop.sh                  # 安全停止
-```
-
-**模型与国内镜像一览**：默认 OPUS-MT（约 80 MB，hf-mirror 优先）；llama 默认型号 PLaMo 3 0.8B（约 0.57 GB）；可选 Hy-MT3、第三方 API 或按需 GLM-OCR（默认全关，仅非 Intel）。权重绝不进 Git，全部走国内优先镜像并做固定 SHA-256 校验。
-
-原生打包 DMG、签名公证、数据目录规则与模型规格/存放目录详见：[安装说明](docs/INSTALL.md)。
+模型规格、国内镜像、数据目录默认位置以及原生安装包构建方式见：[安装说明](docs/INSTALL.md)。
 
 ---
 
-## 使用、设置与第三方 API
+## 使用与设置
 
-- **文献库与阅读**：文件夹归类、自动论文名；悬停看译文、点击编辑；点 **退出编辑模式** 后左页可框选复制原文、点击 PDF 超链接；回收站支持恢复与确认后永久删除。
-- **设置（两端一致的 6 栏目，Intel 为 5 栏）**：**本地机翻、本地大模型（仅非 Intel）、第三方 API、翻译偏好、数据与存储、高级**。各路线 OCR 开关在各自折叠的 **高级设置** 内**互相独立**。切换提供方若有闲置进程会弹出释放弹窗（**取消 / 保留运行并切换 / 释放并切换**），自行决定是否停止不再使用的模型进程。
-- **第三方 OpenAI 兼容 API**：在「第三方 API」页填好地址/模型/密钥后点 **保存并启用**（密钥只存本机 SQLite、不回显明文）；**检测连接并获取模型** 只测连通与拉取模型列表，**不改变当前提供方**。
+- **文献库**：支持文件夹归类（外层「全部文献」只显示未分类文献）、「最近阅读」、搜索与排序、回收站恢复与彻底删除；行尾 **⋯** 二级菜单里查看已翻译页数、重试失败页。
+- **阅读与编辑**：默认编辑模式下悬停看对应译文、点击改译文；点「退出编辑模式」后可自由框选复制原文、点击文内超链接。顶部多标签同时打开多篇文献，**⌘F** 可在当前文献内搜索原文或译文。
+- **设置**：独立设置窗口，左侧功能栏包含 **本地机翻、本地大模型（仅 Apple Silicon）、第三方 API、翻译偏好、数据与存储、高级** 六个栏目，左上角「返回」回到打开设置前的页面：
+  - **第三方 API**：填好地址（Base URL）、模型名称和 API Key 后，「检测连接并获取模型」只测连通与拉列表、不切换当前翻译方式；「保存并启用」才会切换并自动停掉本地大模型。密钥只保存在本机、不回显明文。
+  - **翻译偏好**：「参考文献列表默认保留原文」默认开启。
+  - **切换释放提示**：切换翻译路线时，若有旧模型或旧图内识别进程在新路线用不到，会弹窗让你选「取消 / 保留运行并切换 / 释放并切换」。
+  - **高级**：集中查看低覆盖率「待确认」文献的失败原因与页级说明，可一键重试失败页或确认视为已完成。
 
-<p align="center">
-  <img src="docs/readme-assets/third-party-api.jpg" alt="第三方 API 设置" width="80%" />
-</p>
-
-界面操作步骤、快捷键表、回收站细则与各栏目设置说明见：[使用手册](docs/USER_GUIDE.md)。
-
----
-
-## 测试
-
-```bash
-npm run test:backend    # pytest（backend/tests）
-npm run test:frontend   # Vitest（frontend/src/test）
-npm test                # 后端 + 前端测试一起跑
-npm run test:native     # Swift 全套测试与隔离侧车 E2E（native-macos/Tests）
-```
-
-所有测试使用**独立临时数据目录**与 mock/脚本模型提供方，不碰真实文献库也不下载大模型。原生 Swift 测试需要 Xcode/命令行工具及仓库 `.venv`。前端类型检查与生产构建用 `npm run build`。
+具体操作步骤、快捷键表、历史回退与备份迁移教程见：[使用手册](docs/USER_GUIDE.md)。
 
 ---
 
 ## 隐私与许可证
 
-- **本地数据**：PDF、SQLite、模型与备份全部保存在当前数据目录（指针 `~/.academic-translator/data-location.json`）。备份与校验迁移在 **设置 → 数据与存储** 操作，旧目录默认保留、绝不硬删。
-- **网络与密钥**：纯本地路线不上传文本；**第三方 API** 会把带保护的句子文本发给你配置的接口。第三方 API Key **只存本机 SQLite**。
-- **许可证**：[AGPL-3.0](LICENSE)（Copyright (c) 2026 zzx211；PyMuPDF 为 AGPL-3.0/商业双许可）。模型权重与内嵌中文字体各自许可证说明见：[第三方许可证](docs/THIRD_PARTY_LICENSES.md)。
+- **本地优先**：默认本地机翻与本地大模型都在本机离线运行，论文文本不上传云端；PDF、数据库、模型与备份保存在当前数据目录，可在「设置 → 数据与存储」创建备份或安全迁移位置。
+- **第三方 API 提醒**：选择第三方 API 时，正文句子会发送给你配置的第三方接口服务器，请根据论文保密程度选择路线；API Key 只保存在本机。
+- **许可证**：本项目以 [AGPL-3.0](LICENSE) 开源（Copyright (c) 2026 zzx211）。内嵌运行时组件、第三方库、字体与模型权重的许可说明见：[第三方许可证](docs/THIRD_PARTY_LICENSES.md)。
