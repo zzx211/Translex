@@ -40,3 +40,5 @@ native-macos/.build/
 native-macos/DerivedData/
 native-macos/**/xcuserdata/
 native-macos/**/*.xcuserstate
+
+# End of local environment ignore rules.
